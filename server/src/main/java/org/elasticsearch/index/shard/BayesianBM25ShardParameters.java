@@ -31,4 +31,12 @@ public record BayesianBM25ShardParameters(Set<String> segmentNames, Map<String, 
     public BayesianScoreEstimator.Parameters get(String field) {
         return byField.get(field);
     }
+
+    /**
+     * The idf mass of the reference query that a text field's calibration is defined by, recovered from the field's estimated
+     * {@code alpha}, in the field similarity's score units.
+     */
+    public static double textReferenceMass(double alpha) {
+        return BayesianBM25ShardEstimator.textReferenceMass(alpha);
+    }
 }

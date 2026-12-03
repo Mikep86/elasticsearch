@@ -130,6 +130,8 @@ class BayesianBM25ShardEstimator implements ReferenceManager.RefreshListener {
      */
     private static final double TEXT_SLOPE = 2 * Math.log(19) / 10;
     private static final double TEXT_MIDPOINT = 5;
+    /** Number of typical tokens in the reference query that {@code TEXT_SLOPE} and {@code TEXT_MIDPOINT} are defined by. */
+    private static final int TEXT_REFERENCE_TOKENS = 10;
     /** Number of a source document's most significant terms that form its lexical pseudo-query when fitting the text midpoint. */
     private static final int TEXT_QUERY_TERMS = 10;
     /** Number of random matching documents per pseudo-query that are the negatives of the text midpoint fit. */
@@ -166,6 +168,14 @@ class BayesianBM25ShardEstimator implements ReferenceManager.RefreshListener {
 
     BayesianBM25ShardParameters parameters() {
         return parameters;
+    }
+
+    /**
+     * The idf mass of the reference query that a text field's calibration is defined by, recovered from the field's {@code alpha}: a
+     * query of {@code TEXT_REFERENCE_TOKENS} typical tokens, in the field similarity's score units.
+     */
+    static double textReferenceMass(double alpha) {
+        return TEXT_REFERENCE_TOKENS * TEXT_SLOPE / alpha;
     }
 
     @Override

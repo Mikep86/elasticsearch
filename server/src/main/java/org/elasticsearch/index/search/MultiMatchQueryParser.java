@@ -12,18 +12,27 @@ package org.elasticsearch.index.search;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.index.TermStates;
 import org.apache.lucene.search.BayesianScoreEstimator;
 import org.apache.lucene.search.BayesianScoreQuery;
 import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
+import org.apache.lucene.search.CollectionStatistics;
 import org.apache.lucene.search.DisjunctionMaxQuery;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.LogOddsFusionQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
+import org.apache.lucene.search.SynonymQuery;
 import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.TermStatistics;
+import org.apache.lucene.search.similarities.PerFieldSimilarityWrapper;
+import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.TextFamilyFieldType;
 import org.elasticsearch.index.query.AbstractQueryBuilder;
@@ -31,6 +40,7 @@ import org.elasticsearch.index.query.MultiMatchQueryBuilder;
 import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.shard.BayesianBM25ShardParameters;
+import org.elasticsearch.index.similarity.SimilarityService;
 import org.elasticsearch.lucene.queries.BlendedTermQuery;
 
 import java.io.IOException;
@@ -64,10 +74,11 @@ public class MultiMatchQueryParser extends MatchQueryParser {
     }
 
     /**
-     * Parses the query, additionally fusing already-built clauses when {@code type} is [bayesian].
+     * Parses the query, additionally fusing already-built clauses when {@code type} is [bayesian] or [linear].
      *
-     * @param additionalClauses queries mapped to their field boost, used as extra fusion clauses. Each must score in (0, 1), as
-     *                          {@link LogOddsFusionQuery} requires. Only valid for the [bayesian] type.
+     * @param additionalClauses queries mapped to their field boost, used as extra fusion clauses. Only valid for the [bayesian] and
+     *                          [linear] types. For [bayesian] each must score in (0, 1), as {@link LogOddsFusionQuery} requires; for
+     *                          [linear] each must score non-negatively, already scaled by its calibration slope.
      */
     public Query parse(
         MultiMatchQueryBuilder.Type type,
@@ -76,8 +87,12 @@ public class MultiMatchQueryParser extends MatchQueryParser {
         String minimumShouldMatch,
         Map<Query, Float> additionalClauses
     ) throws IOException {
-        if (additionalClauses.isEmpty() == false && type != MultiMatchQueryBuilder.Type.BAYESIAN) {
-            throw new IllegalArgumentException("additional clauses are only supported by the [bayesian] type, got [" + type + "]");
+        if (additionalClauses.isEmpty() == false
+            && type != MultiMatchQueryBuilder.Type.BAYESIAN
+            && type != MultiMatchQueryBuilder.Type.LINEAR) {
+            throw new IllegalArgumentException(
+                "additional clauses are only supported by the [bayesian] and [linear] types, got [" + type + "]"
+            );
         }
 
         boolean hasMappedField = fieldNames.keySet().stream().anyMatch(k -> context.getFieldType(k) != null);
@@ -91,6 +106,9 @@ public class MultiMatchQueryParser extends MatchQueryParser {
         if (type == MultiMatchQueryBuilder.Type.BAYESIAN) {
             return buildBayesianQuery(fieldNames, value, minimumShouldMatch, additionalClauses);
         }
+        if (type == MultiMatchQueryBuilder.Type.LINEAR) {
+            return buildLinearQuery(fieldNames, value, minimumShouldMatch, additionalClauses);
+        }
 
         final float tieBreaker = groupTieBreaker == null ? type.tieBreaker() : groupTieBreaker;
         final List<Query> queries = switch (type) {
@@ -102,6 +120,7 @@ public class MultiMatchQueryParser extends MatchQueryParser {
             );
             case CROSS_FIELDS -> buildCrossFieldQuery(fieldNames, value, minimumShouldMatch, tieBreaker);
             case BAYESIAN -> throw new IllegalStateException("[bayesian] is built by buildBayesianQuery");
+            case LINEAR -> throw new IllegalStateException("[linear] is built by buildLinearQuery");
         };
         return combineGrouped(queries, tieBreaker);
     }
@@ -164,16 +183,7 @@ public class MultiMatchQueryParser extends MatchQueryParser {
                 continue;
             }
 
-            BayesianScoreEstimator.Parameters parameters = shardParameters == null ? null : shardParameters.get(fieldName);
-            if (parameters == null) {
-                throw new QueryShardException(
-                    context,
-                    "[multi_match] type [bayesian] has no Bayesian BM25 parameters for field ["
-                        + fieldName
-                        + "] on this shard; only full-text fields are estimated, after their first merge"
-                );
-            }
-
+            BayesianScoreEstimator.Parameters parameters = textParameters(shardParameters, fieldName, "bayesian");
             clauses.add(new BayesianScoreQuery(query, parameters.alpha(), parameters.beta(), parameters.baseRate()));
             boosts.add(entry.getValue() == null ? AbstractQueryBuilder.DEFAULT_BOOST : entry.getValue());
         }
@@ -190,6 +200,145 @@ public class MultiMatchQueryParser extends MatchQueryParser {
             return clauses.get(0);
         }
         return new LogOddsFusionQuery(clauses, FUSION_ALPHA, fusionWeights(boosts));
+    }
+
+    /**
+     * Sums the fields' scores, each weighted by its calibration slope, as a {@link BooleanQuery} of boosted {@code SHOULD} clauses. A
+     * text field's BM25 score is weighted by {@code alpha * (ref / S)^gamma}, where {@code S} is the query's idf mass in the field,
+     * {@code ref} the idf mass the field's {@code alpha} is defined at, and {@code gamma} the index's
+     * {@link IndexSettings#BAYESIAN_BM25_IDF_MASS_EXPONENT}. Midpoints are left out: they only shift each clause's score by a constant.
+     */
+    private Query buildLinearQuery(
+        Map<String, Float> fieldNames,
+        Object value,
+        String minimumShouldMatch,
+        Map<Query, Float> additionalClauses
+    ) throws IOException {
+        final BayesianBM25ShardParameters shardParameters = context.getBayesianBM25Parameters();
+        final double gamma = context.getIndexSettings().getValue(IndexSettings.BAYESIAN_BM25_IDF_MASS_EXPONENT);
+        final List<Query> clauses = new ArrayList<>();
+
+        for (Map.Entry<String, Float> entry : fieldNames.entrySet()) {
+            String fieldName = entry.getKey();
+            if (context.getFieldType(fieldName) == null) {
+                // ignore unmapped fields
+                continue;
+            }
+
+            Query query = parse(MatchQueryParser.Type.BOOLEAN, fieldName, value);
+            query = Queries.maybeApplyMinimumShouldMatch(query, minimumShouldMatch);
+            if (query == null || query instanceof MatchNoDocsQuery) {
+                continue;
+            }
+
+            BayesianScoreEstimator.Parameters parameters = textParameters(shardParameters, fieldName, "linear");
+            double mass = queryIdfMass(fieldName, query);
+            if (mass <= 0) {
+                // no query term occurs in the field on this shard, so the field matches nothing
+                continue;
+            }
+            double reference = BayesianBM25ShardParameters.textReferenceMass(parameters.alpha());
+            float boost = entry.getValue() == null ? AbstractQueryBuilder.DEFAULT_BOOST : entry.getValue();
+            clauses.add(new BoostQuery(query, (float) (boost * parameters.alpha() * Math.pow(reference / mass, gamma))));
+        }
+
+        for (Map.Entry<Query, Float> entry : additionalClauses.entrySet()) {
+            float boost = entry.getValue() == null ? AbstractQueryBuilder.DEFAULT_BOOST : entry.getValue();
+            clauses.add(boost == AbstractQueryBuilder.DEFAULT_BOOST ? entry.getKey() : new BoostQuery(entry.getKey(), boost));
+        }
+
+        if (clauses.isEmpty()) {
+            return zeroTermsQuery.asQuery();
+        }
+        if (clauses.size() == 1) {
+            return clauses.get(0);
+        }
+        BooleanQuery.Builder builder = new BooleanQuery.Builder();
+        for (Query clause : clauses) {
+            builder.add(clause, BooleanClause.Occur.SHOULD);
+        }
+        return builder.build();
+    }
+
+    /** The shard's estimated parameters of a text field, failing the query when there are none. */
+    private BayesianScoreEstimator.Parameters textParameters(BayesianBM25ShardParameters shardParameters, String fieldName, String type) {
+        BayesianScoreEstimator.Parameters parameters = shardParameters == null ? null : shardParameters.get(fieldName);
+        if (parameters == null) {
+            throw new QueryShardException(
+                context,
+                "[multi_match] type ["
+                    + type
+                    + "] has no Bayesian BM25 parameters for field ["
+                    + fieldName
+                    + "] on this shard; only full-text fields are estimated, after their first merge"
+            );
+        }
+        return parameters;
+    }
+
+    /**
+     * The query's idf mass in a field: the sum over the query's terms that occur in the field of the largest score each can contribute,
+     * in the field similarity's units, the same units the field's calibration is estimated in. A synonym group counts its largest term
+     * once; terms under {@code MUST_NOT} are left out.
+     */
+    private double queryIdfMass(String field, Query query) throws IOException {
+        final IndexSearcher searcher = context.searcher();
+        final CollectionStatistics collectionStatistics = searcher.collectionStatistics(field);
+        if (collectionStatistics == null) {
+            return 0;
+        }
+        Similarity similarity = searcher.getSimilarity();
+        if (similarity instanceof PerFieldSimilarityWrapper perField) {
+            // the per-field similarity comes wrapped in a guard against zero norms
+            similarity = SimilarityService.unwrap(perField.get(field));
+        }
+
+        final List<Term[]> groups = new ArrayList<>();
+        final List<Boolean> synonyms = new ArrayList<>();
+        query.visit(new QueryVisitor() {
+            @Override
+            public boolean acceptField(String f) {
+                return field.equals(f);
+            }
+
+            @Override
+            public void consumeTerms(Query q, Term... terms) {
+                groups.add(terms);
+                synonyms.add(q instanceof SynonymQuery);
+            }
+
+            @Override
+            public QueryVisitor getSubVisitor(BooleanClause.Occur occur, Query parent) {
+                return occur == BooleanClause.Occur.MUST_NOT ? QueryVisitor.EMPTY_VISITOR : this;
+            }
+        });
+
+        double mass = 0;
+        for (int i = 0; i < groups.size(); i++) {
+            double groupMass = 0;
+            for (Term term : groups.get(i)) {
+                double termMass = largestTermScore(searcher, similarity, collectionStatistics, term);
+                groupMass = synonyms.get(i) ? Math.max(groupMass, termMass) : groupMass + termMass;
+            }
+            mass += groupMass;
+        }
+        return mass;
+    }
+
+    /** The largest score a term can contribute, at unbounded term frequency, or 0 if it does not occur in the field. */
+    private static double largestTermScore(
+        IndexSearcher searcher,
+        Similarity similarity,
+        CollectionStatistics collectionStatistics,
+        Term term
+    ) throws IOException {
+        TermStates states = TermStates.build(searcher, term, true);
+        if (states.docFreq() == 0) {
+            return 0;
+        }
+        // the searcher's term statistics, which are the aggregated ones under dfs_query_then_fetch
+        TermStatistics termStatistics = searcher.termStatistics(term, states.docFreq(), states.totalTermFreq());
+        return similarity.scorer(1f, collectionStatistics, termStatistics).score(Float.MAX_VALUE, 1L);
     }
 
     /** Normalizes the field boosts into fusion weights that sum to one, or {@code null} if every field is weighted equally. */

@@ -1373,6 +1373,19 @@ public final class IndexSettings {
         Property.Final
     );
 
+    /**
+     * How strongly the [linear] multi_match type normalizes each text field's BM25 score by the query's idf mass: 0 keeps the field's
+     * fixed calibration, 1 divides by the query's idf mass.
+     */
+    public static final Setting<Double> BAYESIAN_BM25_IDF_MASS_EXPONENT = Setting.doubleSetting(
+        "index.bayesian_bm25.idf_mass_exponent",
+        0.4,
+        0.0,
+        1.0,
+        Property.IndexScope,
+        Property.Dynamic
+    );
+
     public static final Setting<Boolean> USE_ES_812_POSTINGS_FORMAT = Setting.boolSetting("index.use_legacy_postings_format", settings -> {
         if (settings == null) {
             return Boolean.FALSE.toString();

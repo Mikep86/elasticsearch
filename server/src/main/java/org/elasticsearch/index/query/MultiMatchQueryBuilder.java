@@ -135,7 +135,13 @@ public final class MultiMatchQueryBuilder extends AbstractQueryBuilder<MultiMatc
          * Calibrates each field's BM25 score into a probability using the shard's estimated Bayesian BM25 parameters
          * and fuses the fields by log-odds
          */
-        BAYESIAN(MatchQueryParser.Type.BOOLEAN, 0.0f, new ParseField("bayesian"));
+        BAYESIAN(MatchQueryParser.Type.BOOLEAN, 0.0f, new ParseField("bayesian")),
+
+        /**
+         * Sums the fields' scores, each weighted by its shard calibration slope; text fields are also normalized by the query's idf
+         * mass in the field, see {@link org.elasticsearch.index.IndexSettings#BAYESIAN_BM25_IDF_MASS_EXPONENT}
+         */
+        LINEAR(MatchQueryParser.Type.BOOLEAN, 0.0f, new ParseField("linear"));
 
         private final MatchQueryParser.Type matchQueryType;
         private final float tieBreaker;
@@ -180,10 +186,13 @@ public final class MultiMatchQueryBuilder extends AbstractQueryBuilder<MultiMatc
 
         @Override
         public void writeTo(StreamOutput out) throws IOException {
-            if (this == BAYESIAN && out.getTransportVersion().supports(MULTI_MATCH_BAYESIAN_TYPE) == false) {
+            // LINEAR intentionally shares the bayesian type's transport version: only one new transport version is supported per branch,
+            // and both types ship together
+            if ((this == BAYESIAN || this == LINEAR) && out.getTransportVersion().supports(MULTI_MATCH_BAYESIAN_TYPE) == false) {
                 throw new ElasticsearchStatusException(
-                    "[multi_match] type [bayesian] is not supported by nodes on transport version [{}]",
+                    "[multi_match] type [{}] is not supported by nodes on transport version [{}]",
                     RestStatus.BAD_REQUEST,
+                    parseField.getPreferredName(),
                     out.getTransportVersion()
                 );
             }
@@ -750,18 +759,19 @@ public final class MultiMatchQueryBuilder extends AbstractQueryBuilder<MultiMatc
     }
 
     /**
-     * Builds the [bayesian] query, fusing {@code additionalClauses} with the lexical clauses of this query's fields.
+     * Builds the [bayesian] or [linear] query, fusing {@code additionalClauses} with the lexical clauses of this query's fields.
      *
      * @param excludedFields fields to leave out of the lexical clauses because {@code additionalClauses} already covers them
-     * @param additionalClauses already-built queries mapped to their field boost; each must score in (0, 1)
+     * @param additionalClauses already-built queries mapped to their field boost; see {@link MultiMatchQueryParser#parse} for what
+     *                          each type requires of their scores
      */
-    public Query toBayesianQuery(
+    public Query toFusedQuery(
         SearchExecutionContext context,
         MaxClauseCountQueryVisitor queryVisitor,
         Set<String> excludedFields,
         Map<Query, Float> additionalClauses
     ) throws IOException {
-        assert type == Type.BAYESIAN : "expected type [bayesian] but was [" + type + "]";
+        assert type == Type.BAYESIAN || type == Type.LINEAR : "expected type [bayesian] or [linear] but was [" + type + "]";
         MultiMatchQueryParser multiMatchQuery = newParser(context, queryVisitor);
         Map<String, Float> fields = new HashMap<>(resolveFields(context, multiMatchQuery));
         fields.keySet().removeAll(excludedFields);

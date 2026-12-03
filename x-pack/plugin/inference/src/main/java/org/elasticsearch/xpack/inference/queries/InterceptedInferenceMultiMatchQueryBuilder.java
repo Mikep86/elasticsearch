@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.inference.queries;
 
 import org.apache.lucene.search.BayesianScoreEstimator;
 import org.apache.lucene.search.BayesianScoreQuery;
+import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.Query;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -37,7 +38,7 @@ import java.util.Objects;
 
 /**
  * Intercepts {@code multi_match} queries so that {@code semantic_text} fields are queried with a {@link SemanticQueryBuilder}.
- * Only the {@code best_fields}, {@code most_fields} and {@code bayesian} types can be combined with semantic queries.
+ * Only the {@code best_fields}, {@code most_fields}, {@code bayesian} and {@code linear} types can be combined with semantic queries.
  */
 public class InterceptedInferenceMultiMatchQueryBuilder extends InterceptedInferenceQueryBuilder<MultiMatchQueryBuilder> {
     public static final String NAME = "intercepted_inference_multi_match";
@@ -47,8 +48,8 @@ public class InterceptedInferenceMultiMatchQueryBuilder extends InterceptedInfer
     private static final TransportVersion MULTI_MATCH_QUERY_INTERCEPTION = TransportVersion.fromName("multi_match_bayesian_type");
 
     /**
-     * The semantic clauses of a [bayesian] query by field, which are fused with the lexical fields in {@link #doToQuery}. Only set while
-     * rewriting on a data node, so it is never serialized.
+     * The semantic clauses of a [bayesian] or [linear] query by field, which are fused with the lexical fields in {@link #doToQuery}.
+     * Only set while rewriting on a data node, so it is never serialized.
      */
     @Nullable
     private final Map<String, QueryBuilder> semanticQueries;
@@ -136,7 +137,7 @@ public class InterceptedInferenceMultiMatchQueryBuilder extends InterceptedInfer
         // Data node safety net: a wildcard can resolve to inference fields only in some indices
         validateTypeSupportsInferenceFields();
 
-        if (originalQuery.type() == MultiMatchQueryBuilder.Type.BAYESIAN) {
+        if (isFused(originalQuery.type())) {
             // The semantic clauses are fused with the lexical fields in doToQuery, once doRewriteIntercepted has rewritten them
             return this;
         }
@@ -161,7 +162,7 @@ public class InterceptedInferenceMultiMatchQueryBuilder extends InterceptedInfer
 
     @Override
     protected QueryBuilder doRewriteIntercepted(QueryRewriteContext queryRewriteContext) throws IOException {
-        if (originalQuery.type() != MultiMatchQueryBuilder.Type.BAYESIAN || queryRewriteContext.convertToSearchExecutionContext() == null) {
+        if (isFused(originalQuery.type()) == false || queryRewriteContext.convertToSearchExecutionContext() == null) {
             return this;
         }
 
@@ -203,16 +204,49 @@ public class InterceptedInferenceMultiMatchQueryBuilder extends InterceptedInfer
             if (parameters == null) {
                 throw new QueryShardException(
                     context,
-                    "[multi_match] type [bayesian] has no vector calibration parameters for field ["
+                    "[multi_match] type ["
+                        + originalQuery.type().parseField().getPreferredName()
+                        + "] has no vector calibration parameters for field ["
                         + field
                         + "] on this shard; they are estimated for float dense and sparse embeddings, after the first merge"
                 );
             }
 
             Query query = entry.getValue().toQuery(context, queryVisitor);
-            semanticClauses.put(new BayesianScoreQuery(query, parameters.alpha(), parameters.beta()), inferenceFields.get(field));
+            semanticClauses.put(semanticClause(context, field, query, parameters), inferenceFields.get(field));
         }
-        return originalQuery.toBayesianQuery(context, queryVisitor, semanticQueries.keySet(), semanticClauses);
+        return originalQuery.toFusedQuery(context, queryVisitor, semanticQueries.keySet(), semanticClauses);
+    }
+
+    /**
+     * A semantic field's fusion clause: a calibrated probability for [bayesian], and the vector score weighted by its calibration slope
+     * for [linear], where the midpoint only shifts the score by a constant and is left out.
+     */
+    private Query semanticClause(SearchExecutionContext context, String field, Query query, BayesianScoreEstimator.Parameters parameters) {
+        return switch (originalQuery.type()) {
+            case BAYESIAN -> new BayesianScoreQuery(query, parameters.alpha(), parameters.beta());
+            case LINEAR -> {
+                if (Float.isFinite(parameters.alpha()) == false || parameters.alpha() <= 0) {
+                    throw new QueryShardException(
+                        context,
+                        "[multi_match] type [linear] needs a positive vector calibration slope for field ["
+                            + field
+                            + "], got ["
+                            + parameters.alpha()
+                            + "]"
+                    );
+                }
+                yield new BoostQuery(query, parameters.alpha());
+            }
+            case BEST_FIELDS, MOST_FIELDS, CROSS_FIELDS, PHRASE, PHRASE_PREFIX, BOOL_PREFIX -> throw new IllegalStateException(
+                "[" + originalQuery.type().parseField().getPreferredName() + "] queries are not fused"
+            );
+        };
+    }
+
+    /** Whether the type fuses the semantic clauses with the lexical fields in {@link #doToQuery}. */
+    private static boolean isFused(MultiMatchQueryBuilder.Type type) {
+        return type == MultiMatchQueryBuilder.Type.BAYESIAN || type == MultiMatchQueryBuilder.Type.LINEAR;
     }
 
     @Override
@@ -268,7 +302,9 @@ public class InterceptedInferenceMultiMatchQueryBuilder extends InterceptedInfer
                 yield bool;
             }
             case CROSS_FIELDS, PHRASE, PHRASE_PREFIX, BOOL_PREFIX -> throw unsupportedTypeException();
-            case BAYESIAN -> throw new IllegalStateException("[bayesian] queries are fused in doToQuery");
+            case BAYESIAN, LINEAR -> throw new IllegalStateException(
+                "[" + originalQuery.type().parseField().getPreferredName() + "] queries are fused in doToQuery"
+            );
         };
     }
 
@@ -277,7 +313,7 @@ public class InterceptedInferenceMultiMatchQueryBuilder extends InterceptedInfer
      */
     private void validateTypeSupportsInferenceFields() {
         switch (originalQuery.type()) {
-            case BEST_FIELDS, MOST_FIELDS, BAYESIAN -> {
+            case BEST_FIELDS, MOST_FIELDS, BAYESIAN, LINEAR -> {
             }
             case CROSS_FIELDS, PHRASE, PHRASE_PREFIX, BOOL_PREFIX -> throw unsupportedTypeException();
         }
@@ -289,7 +325,7 @@ public class InterceptedInferenceMultiMatchQueryBuilder extends InterceptedInfer
                 + MultiMatchQueryBuilder.NAME
                 + "] query type ["
                 + originalQuery.type().parseField().getPreferredName()
-                + "] is not supported when querying semantic_text fields. Supported types: [best_fields, most_fields, bayesian]"
+                + "] is not supported when querying semantic_text fields. Supported types: [best_fields, most_fields, bayesian, linear]"
         );
     }
 
