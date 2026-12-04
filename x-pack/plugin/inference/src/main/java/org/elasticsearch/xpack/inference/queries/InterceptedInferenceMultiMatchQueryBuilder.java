@@ -197,49 +197,59 @@ public class InterceptedInferenceMultiMatchQueryBuilder extends InterceptedInfer
         Map<Query, Float> semanticClauses = new LinkedHashMap<>();
         for (Map.Entry<String, QueryBuilder> entry : semanticQueries.entrySet()) {
             String field = entry.getKey();
-            BayesianScoreEstimator.Parameters parameters = shardParameters == null
-                ? null
-                : shardParameters.get(SemanticTextField.getEmbeddingsFieldName(field));
-
-            if (parameters == null) {
-                throw new QueryShardException(
-                    context,
-                    "[multi_match] type ["
-                        + originalQuery.type().parseField().getPreferredName()
-                        + "] has no vector calibration parameters for field ["
-                        + field
-                        + "] on this shard; they are estimated for float dense and sparse embeddings, after the first merge"
-                );
-            }
-
             Query query = entry.getValue().toQuery(context, queryVisitor);
-            semanticClauses.put(semanticClause(context, field, query, parameters), inferenceFields.get(field));
+            semanticClauses.put(semanticClause(context, field, query, shardParameters), inferenceFields.get(field));
         }
         return originalQuery.toFusedQuery(context, queryVisitor, semanticQueries.keySet(), semanticClauses);
     }
 
     /**
-     * A semantic field's fusion clause: a calibrated probability for [bayesian], and the vector score weighted by its calibration slope
-     * for [linear], where the midpoint only shifts the score by a constant and is left out.
+     * A semantic field's fusion clause: a calibrated probability for [bayesian], and for [linear] the vector score normalized by the
+     * field's anchors, so that one step from a random document's score to a typical nearest neighbor's is worth 1. The anchors' offset
+     * is left out: it only shifts the score of every document the vector clause matches.
      */
-    private Query semanticClause(SearchExecutionContext context, String field, Query query, BayesianScoreEstimator.Parameters parameters) {
+    private Query semanticClause(
+        SearchExecutionContext context,
+        String field,
+        Query query,
+        @Nullable BayesianBM25ShardParameters shardParameters
+    ) {
+        String embeddingsField = SemanticTextField.getEmbeddingsFieldName(field);
+        String type = originalQuery.type().parseField().getPreferredName();
         return switch (originalQuery.type()) {
-            case BAYESIAN -> new BayesianScoreQuery(query, parameters.alpha(), parameters.beta());
-            case LINEAR -> {
-                if (Float.isFinite(parameters.alpha()) == false || parameters.alpha() <= 0) {
+            case BAYESIAN -> {
+                BayesianScoreEstimator.Parameters parameters = shardParameters == null ? null : shardParameters.get(embeddingsField);
+                if (parameters == null) {
                     throw new QueryShardException(
                         context,
-                        "[multi_match] type [linear] needs a positive vector calibration slope for field ["
+                        "[multi_match] type ["
+                            + type
+                            + "] has no vector calibration parameters for field ["
                             + field
-                            + "], got ["
-                            + parameters.alpha()
-                            + "]"
+                            + "] on this shard; they are estimated for float dense and sparse embeddings, after the first merge"
                     );
                 }
-                yield new BoostQuery(query, parameters.alpha());
+                yield new BayesianScoreQuery(query, parameters.alpha(), parameters.beta());
+            }
+            case LINEAR -> {
+                BayesianBM25ShardParameters.VectorAnchors anchors = shardParameters == null
+                    ? null
+                    : shardParameters.anchors(embeddingsField);
+                if (anchors == null) {
+                    throw new QueryShardException(
+                        context,
+                        "[multi_match] type ["
+                            + type
+                            + "] has no vector anchors for field ["
+                            + field
+                            + "] on this shard; they are estimated for float dense embeddings only, after the first merge, "
+                            + "so sparse semantic_text fields are not supported"
+                    );
+                }
+                yield new BoostQuery(query, (float) (1 / (anchors.positive() - anchors.random())));
             }
             case BEST_FIELDS, MOST_FIELDS, CROSS_FIELDS, PHRASE, PHRASE_PREFIX, BOOL_PREFIX -> throw new IllegalStateException(
-                "[" + originalQuery.type().parseField().getPreferredName() + "] queries are not fused"
+                "[" + type + "] queries are not fused"
             );
         };
     }

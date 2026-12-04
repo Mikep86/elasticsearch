@@ -138,8 +138,10 @@ public final class MultiMatchQueryBuilder extends AbstractQueryBuilder<MultiMatc
         BAYESIAN(MatchQueryParser.Type.BOOLEAN, 0.0f, new ParseField("bayesian")),
 
         /**
-         * Sums the fields' scores, each weighted by its shard calibration slope; text fields are also normalized by the query's idf
-         * mass in the field, see {@link org.elasticsearch.index.IndexSettings#BAYESIAN_BM25_IDF_MASS_EXPONENT}
+         * Sums the fields' normalized scores, half of the weight going to the text fields and half to the semantic fields. Text scores
+         * are normalized by the query's idf mass in the field (see
+         * {@link org.elasticsearch.index.IndexSettings#BAYESIAN_BM25_TEXT_NORMALIZATION}), dense vector scores by the shard's anchors,
+         * so that both score about 1 for a typical strong match
          */
         LINEAR(MatchQueryParser.Type.BOOLEAN, 0.0f, new ParseField("linear"));
 

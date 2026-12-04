@@ -78,7 +78,8 @@ public class MultiMatchQueryParser extends MatchQueryParser {
      *
      * @param additionalClauses queries mapped to their field boost, used as extra fusion clauses. Only valid for the [bayesian] and
      *                          [linear] types. For [bayesian] each must score in (0, 1), as {@link LogOddsFusionQuery} requires; for
-     *                          [linear] each must score non-negatively, already scaled by its calibration slope.
+     *                          [linear] each must score non-negatively, already normalized like the text fields (see
+     *                          {@link #buildLinearQuery}).
      */
     public Query parse(
         MultiMatchQueryBuilder.Type type,
@@ -203,13 +204,15 @@ public class MultiMatchQueryParser extends MatchQueryParser {
     }
 
     /**
-     * Sums the fields' scores, each weighted by its calibration slope, as a {@link BooleanQuery} of boosted {@code SHOULD} clauses. With
-     * {@code S} the query's idf mass in a text field, {@code n} the number of its tokens that occur in the field, {@code mu} the field's
-     * typical token mass and {@code ref} the idf mass the field's {@code alpha} is defined at, the field's BM25 score is weighted by
-     * {@code alpha * ref / sqrt(S * n * mu)} under {@link IndexSettings.BayesianTextNormalization#QUERY_RARITY} (the default), and by
-     * {@code alpha * (ref / S)^gamma} under {@link IndexSettings.BayesianTextNormalization#IDF_MASS_EXPONENT}, with {@code gamma} the index's
-     * {@link IndexSettings#BAYESIAN_BM25_IDF_MASS_EXPONENT}. Both equal {@code alpha} for the reference query. Midpoints are left out:
-     * they only shift each clause's score by a constant.
+     * Sums the fields' normalized scores as a {@link BooleanQuery} of boosted {@code SHOULD} clauses, with half of the weight shared equally
+     * by the text fields and half by the {@code additionalClauses} (the semantic fields), or all of it on one side if the other is empty.
+     * A text field's BM25 score is normalized so that no match scores 0 and a full match of the query's tokens about 1: with {@code S}
+     * the query's idf mass in the field, {@code n} the number of its tokens that occur in the field, {@code mu} the field's typical token
+     * mass and {@code ref} the idf mass the field's calibration is defined at, it is divided by {@code sqrt(S * n * mu)} under
+     * {@link IndexSettings.BayesianTextNormalization#QUERY_RARITY} (the default), or by {@code S^gamma * ref^(1 - gamma)} under
+     * {@link IndexSettings.BayesianTextNormalization#IDF_MASS_EXPONENT}, with {@code gamma} the index's
+     * {@link IndexSettings#BAYESIAN_BM25_IDF_MASS_EXPONENT}. The additional clauses must already be normalized the same way and score
+     * non-negatively; each is weighted by its share times its field boost.
      */
     private Query buildLinearQuery(
         Map<String, Float> fieldNames,
@@ -221,7 +224,9 @@ public class MultiMatchQueryParser extends MatchQueryParser {
         final IndexSettings.BayesianTextNormalization normalization = context.getIndexSettings()
             .getValue(IndexSettings.BAYESIAN_BM25_TEXT_NORMALIZATION);
         final double gamma = context.getIndexSettings().getValue(IndexSettings.BAYESIAN_BM25_IDF_MASS_EXPONENT);
-        final List<Query> clauses = new ArrayList<>();
+        final List<Query> textQueries = new ArrayList<>();
+        final List<Double> textWeights = new ArrayList<>();
+        int textFields = 0;
 
         for (Map.Entry<String, Float> entry : fieldNames.entrySet()) {
             String fieldName = entry.getKey();
@@ -237,25 +242,34 @@ public class MultiMatchQueryParser extends MatchQueryParser {
             }
 
             BayesianScoreEstimator.Parameters parameters = textParameters(shardParameters, fieldName, "linear");
+            textFields++;
             QueryMass queryMass = queryIdfMass(fieldName, query);
             if (queryMass.mass() <= 0) {
-                // no query term occurs in the field on this shard, so the field matches nothing
+                // no query term occurs in the field on this shard, so the field matches nothing; it still takes its share
                 continue;
             }
             double reference = BayesianBM25ShardParameters.textReferenceMass(parameters.alpha());
-            double scale = switch (normalization) {
-                case QUERY_RARITY -> reference / Math.sqrt(
+            double normalizer = switch (normalization) {
+                case QUERY_RARITY -> Math.sqrt(
                     queryMass.mass() * queryMass.tokens() * BayesianBM25ShardParameters.textTokenMass(parameters.alpha())
                 );
-                case IDF_MASS_EXPONENT -> Math.pow(reference / queryMass.mass(), gamma);
+                case IDF_MASS_EXPONENT -> Math.pow(queryMass.mass(), gamma) * Math.pow(reference, 1 - gamma);
             };
             float boost = entry.getValue() == null ? AbstractQueryBuilder.DEFAULT_BOOST : entry.getValue();
-            clauses.add(new BoostQuery(query, (float) (boost * parameters.alpha() * scale)));
+            textQueries.add(query);
+            textWeights.add(boost / normalizer);
         }
 
+        final int semanticFields = additionalClauses.size();
+        final double textShare = textFields == 0 ? 0 : (semanticFields == 0 ? 1.0 : 0.5) / textFields;
+        final double semanticShare = semanticFields == 0 ? 0 : (textFields == 0 ? 1.0 : 0.5) / semanticFields;
+        final List<Query> clauses = new ArrayList<>();
+        for (int i = 0; i < textQueries.size(); i++) {
+            clauses.add(new BoostQuery(textQueries.get(i), (float) (textShare * textWeights.get(i))));
+        }
         for (Map.Entry<Query, Float> entry : additionalClauses.entrySet()) {
             float boost = entry.getValue() == null ? AbstractQueryBuilder.DEFAULT_BOOST : entry.getValue();
-            clauses.add(boost == AbstractQueryBuilder.DEFAULT_BOOST ? entry.getKey() : new BoostQuery(entry.getKey(), boost));
+            clauses.add(new BoostQuery(entry.getKey(), (float) (semanticShare * boost)));
         }
 
         if (clauses.isEmpty()) {

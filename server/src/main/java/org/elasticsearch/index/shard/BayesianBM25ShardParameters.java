@@ -17,19 +17,39 @@ import java.util.Set;
 
 /**
  * Bayesian BM25 parameters estimated for the full-text fields of a shard, and the merged segments they were computed from. Also holds
- * the sigmoid calibration of semantic fields' vector scores, keyed by the name of the dense vector field that holds their embeddings.
+ * the sigmoid calibration of semantic fields' vector scores and the anchors of their dense vector scores, both keyed by the name of the
+ * dense vector field that holds their embeddings.
  */
-public record BayesianBM25ShardParameters(Set<String> segmentNames, Map<String, BayesianScoreEstimator.Parameters> byField) {
+public record BayesianBM25ShardParameters(
+    Set<String> segmentNames,
+    Map<String, BayesianScoreEstimator.Parameters> byField,
+    Map<String, VectorAnchors> vectorAnchors
+) {
+
+    /**
+     * Two reference scores of a dense vector field, which the [linear] multi_match type maps to 0 and 1.
+     *
+     * @param random the mean score of sampled documents against random documents
+     * @param positive the mean score of sampled documents against their nearest neighbors
+     */
+    public record VectorAnchors(double random, double positive) {}
 
     public BayesianBM25ShardParameters {
         segmentNames = Set.copyOf(segmentNames);
         byField = Map.copyOf(byField);
+        vectorAnchors = Map.copyOf(vectorAnchors);
     }
 
     /** Returns the parameters estimated for the field, or {@code null} if there are none. */
     @Nullable
     public BayesianScoreEstimator.Parameters get(String field) {
         return byField.get(field);
+    }
+
+    /** Returns the anchors estimated for the dense vector field, or {@code null} if there are none. */
+    @Nullable
+    public VectorAnchors anchors(String field) {
+        return vectorAnchors.get(field);
     }
 
     /**

@@ -53,6 +53,7 @@ import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -235,15 +236,23 @@ class BayesianBM25ShardEstimator implements ReferenceManager.RefreshListener {
         try (Engine.Searcher searcher = engineSupplier.get().acquireSearcher("bayesian_bm25_estimate")) {
             final Set<String> segmentNames = mergedSegmentNames(searcher);
             final Map<String, BayesianScoreEstimator.Parameters> byField = new HashMap<>();
+            final Map<String, BayesianBM25ShardParameters.VectorAnchors> vectorAnchors = new HashMap<>();
             // Vector fields first: their sampled documents' nearest neighbors anchor the text fields' midpoints
             final Map<Integer, Set<Integer>> vectorNeighbors = new HashMap<>();
             for (MappedFieldType fieldType : semanticEmbeddingFields()) {
                 try {
-                    BayesianScoreEstimator.Parameters vectorParameters = switch (fieldType) {
-                        case DenseVectorFieldType dense -> estimateVector(searcher, dense, vectorNeighbors);
-                        case SparseVectorFieldType sparse -> estimateSparse(searcher, sparse);
+                    BayesianScoreEstimator.Parameters vectorParameters;
+                    switch (fieldType) {
+                        case DenseVectorFieldType dense -> {
+                            VectorEstimate estimate = estimateVector(searcher, dense, vectorNeighbors);
+                            vectorParameters = estimate == null ? null : estimate.parameters();
+                            if (estimate != null && estimate.anchors() != null) {
+                                vectorAnchors.put(fieldType.name(), estimate.anchors());
+                            }
+                        }
+                        case SparseVectorFieldType sparse -> vectorParameters = estimateSparse(searcher, sparse);
                         default -> throw new AssertionError("unexpected embedding field type [" + fieldType.typeName() + "]");
-                    };
+                    }
                     if (vectorParameters != null) {
                         byField.put(fieldType.name(), vectorParameters);
                     }
@@ -263,7 +272,7 @@ class BayesianBM25ShardEstimator implements ReferenceManager.RefreshListener {
                     logger.warn("[{}] failed to estimate Bayesian BM25 parameters for field [{}]", shardId, field, e);
                 }
             }
-            parameters = new BayesianBM25ShardParameters(segmentNames, byField);
+            parameters = new BayesianBM25ShardParameters(segmentNames, byField, vectorAnchors);
         }
     }
 
@@ -686,14 +695,13 @@ class BayesianBM25ShardEstimator implements ReferenceManager.RefreshListener {
      * {@link #VECTOR_NEIGHBORS} documents, excluding its own, with the same nested kNN query that searches use, and is also scored
      * against random documents. See {@link #twoPoolParameters} for how the scores become sigmoid parameters. No base rate is estimated.
      *
+     * The same pools give the field's anchors: the mean score of the positives and of the random documents.
+     *
      * @param neighbors collects, for each sampled document, its {@link #VECTOR_POSITIVES} nearest neighbors, by shard doc id
-     * @return the parameters, or {@code null} if the field has no vectors on this shard
+     * @return the parameters and anchors, or {@code null} if the field has no vectors on this shard
      */
-    private BayesianScoreEstimator.Parameters estimateVector(
-        Engine.Searcher searcher,
-        DenseVectorFieldType fieldType,
-        Map<Integer, Set<Integer>> neighbors
-    ) throws IOException {
+    private VectorEstimate estimateVector(Engine.Searcher searcher, DenseVectorFieldType fieldType, Map<Integer, Set<Integer>> neighbors)
+        throws IOException {
         final String field = fieldType.name();
         final IndexSettings indexSettings = mapperService.getIndexSettings();
         final BitSetProducer parentFilter = mapperService.parserContext()
@@ -777,7 +785,7 @@ class BayesianBM25ShardEstimator implements ReferenceManager.RefreshListener {
             }
         }
         final float[] randomNegatives = scoreRandomDocuments(leaves, leafStarts, field, parentFilter, vectors, sourceParents);
-        return twoPoolParameters(
+        final BayesianScoreEstimator.Parameters parameters = twoPoolParameters(
             positives,
             positiveCount,
             hardNegatives,
@@ -787,6 +795,50 @@ class BayesianBM25ShardEstimator implements ReferenceManager.RefreshListener {
             scores,
             scoreCount
         );
+        return new VectorEstimate(parameters, vectorAnchors(positives, positiveCount, randomNegatives, randomNegatives.length));
+    }
+
+    /**
+     * A dense vector field's calibration and anchors.
+     *
+     * @param parameters the sigmoid parameters, or {@code null} if there are none
+     * @param anchors the anchors, or {@code null} if there are none
+     */
+    private record VectorEstimate(
+        @Nullable BayesianScoreEstimator.Parameters parameters,
+        @Nullable BayesianBM25ShardParameters.VectorAnchors anchors
+    ) {}
+
+    /**
+     * The anchors of a dense vector field: the mean score of the positives (the nearest neighbors) and of the random documents, or
+     * {@code null} if either pool is empty or the positives do not score above the random documents.
+     */
+    @Nullable
+    private static BayesianBM25ShardParameters.VectorAnchors vectorAnchors(
+        float[] positives,
+        int positiveCount,
+        float[] randomNegatives,
+        int randomNegativeCount
+    ) {
+        final double positive = finiteMean(positives, positiveCount);
+        final double random = finiteMean(randomNegatives, randomNegativeCount);
+        if (Double.isNaN(positive) || Double.isNaN(random) || positive <= random) {
+            return null;
+        }
+        return new BayesianBM25ShardParameters.VectorAnchors(random, positive);
+    }
+
+    /** The mean of the finite values among the first {@code count}, or NaN if there are none. */
+    private static double finiteMean(float[] values, int count) {
+        double sum = 0;
+        int n = 0;
+        for (int i = 0; i < count; i++) {
+            if (Float.isFinite(values[i])) {
+                sum += values[i];
+                n++;
+            }
+        }
+        return n == 0 ? Double.NaN : sum / n;
     }
 
     /**

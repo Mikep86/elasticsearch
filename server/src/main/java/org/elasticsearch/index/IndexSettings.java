@@ -1380,7 +1380,10 @@ public final class IndexSettings {
          * field: as length-independent as dividing by the query's idf mass, with more weight for queries of rarer terms.
          */
         QUERY_RARITY,
-        /** Divides by the query's idf mass to the power {@link #BAYESIAN_BM25_IDF_MASS_EXPONENT}. */
+        /**
+         * Divides by the query's idf mass to the power {@link #BAYESIAN_BM25_IDF_MASS_EXPONENT}, times the field's reference idf mass to
+         * the remaining power.
+         */
         IDF_MASS_EXPONENT
     }
 
