@@ -175,7 +175,12 @@ class BayesianBM25ShardEstimator implements ReferenceManager.RefreshListener {
      * query of {@code TEXT_REFERENCE_TOKENS} typical tokens, in the field similarity's score units.
      */
     static double textReferenceMass(double alpha) {
-        return TEXT_REFERENCE_TOKENS * TEXT_SLOPE / alpha;
+        return TEXT_REFERENCE_TOKENS * textTokenMass(alpha);
+    }
+
+    /** The largest score a typical token of a text field contributes ({@code mu}), recovered from the field's {@code alpha}. */
+    static double textTokenMass(double alpha) {
+        return TEXT_SLOPE / alpha;
     }
 
     @Override

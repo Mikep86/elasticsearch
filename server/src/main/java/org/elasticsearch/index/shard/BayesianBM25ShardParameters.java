@@ -39,4 +39,12 @@ public record BayesianBM25ShardParameters(Set<String> segmentNames, Map<String, 
     public static double textReferenceMass(double alpha) {
         return BayesianBM25ShardEstimator.textReferenceMass(alpha);
     }
+
+    /**
+     * The largest score a typical token of a text field contributes, recovered from the field's estimated {@code alpha}, in the field
+     * similarity's score units.
+     */
+    public static double textTokenMass(double alpha) {
+        return BayesianBM25ShardEstimator.textTokenMass(alpha);
+    }
 }
