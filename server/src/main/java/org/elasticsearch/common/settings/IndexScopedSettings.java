@@ -233,8 +233,6 @@ public final class IndexScopedSettings extends AbstractScopedSettings {
                 IndexSettings.BAYESIAN_BM25_ESTIMATE_ON_MERGE,
                 IndexSettings.BAYESIAN_BM25_N_SAMPLES,
                 IndexSettings.BAYESIAN_BM25_TOKENS_PER_QUERY,
-                IndexSettings.BAYESIAN_BM25_TEXT_NORMALIZATION,
-                IndexSettings.BAYESIAN_BM25_IDF_MASS_EXPONENT,
                 IndexSettings.USE_DOC_VALUES_SKIPPER,
                 IndexSettings.INTRA_MERGE_PARALLELISM_ENABLED_SETTING,
 

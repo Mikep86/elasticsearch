@@ -1373,42 +1373,6 @@ public final class IndexSettings {
         Property.Final
     );
 
-    /** How the [linear] multi_match type normalizes each text field's BM25 score. */
-    public enum BayesianTextNormalization {
-        /**
-         * Divides by the geometric mean of the query's idf mass and the idf mass of as many typical tokens as the query has in the
-         * field: as length-independent as dividing by the query's idf mass, with more weight for queries of rarer terms.
-         */
-        QUERY_RARITY,
-        /**
-         * Divides by the query's idf mass to the power {@link #BAYESIAN_BM25_IDF_MASS_EXPONENT}, times the field's reference idf mass to
-         * the remaining power.
-         */
-        IDF_MASS_EXPONENT
-    }
-
-    public static final Setting<BayesianTextNormalization> BAYESIAN_BM25_TEXT_NORMALIZATION = Setting.enumSetting(
-        BayesianTextNormalization.class,
-        "index.bayesian_bm25.text_normalization",
-        BayesianTextNormalization.QUERY_RARITY,
-        Property.IndexScope,
-        Property.Dynamic
-    );
-
-    /**
-     * How strongly the [linear] multi_match type normalizes each text field's BM25 score by the query's idf mass when
-     * {@link #BAYESIAN_BM25_TEXT_NORMALIZATION} is [idf_mass_exponent]: 0 keeps the field's fixed calibration, 1 divides by the query's
-     * idf mass.
-     */
-    public static final Setting<Double> BAYESIAN_BM25_IDF_MASS_EXPONENT = Setting.doubleSetting(
-        "index.bayesian_bm25.idf_mass_exponent",
-        0.4,
-        0.0,
-        1.0,
-        Property.IndexScope,
-        Property.Dynamic
-    );
-
     public static final Setting<Boolean> USE_ES_812_POSTINGS_FORMAT = Setting.boolSetting("index.use_legacy_postings_format", settings -> {
         if (settings == null) {
             return Boolean.FALSE.toString();

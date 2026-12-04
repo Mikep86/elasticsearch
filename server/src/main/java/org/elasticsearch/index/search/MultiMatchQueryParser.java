@@ -32,7 +32,6 @@ import org.apache.lucene.search.similarities.PerFieldSimilarityWrapper;
 import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.lucene.search.Queries;
-import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.TextFamilyFieldType;
 import org.elasticsearch.index.query.AbstractQueryBuilder;
@@ -206,13 +205,9 @@ public class MultiMatchQueryParser extends MatchQueryParser {
     /**
      * Sums the fields' normalized scores as a {@link BooleanQuery} of boosted {@code SHOULD} clauses, with half of the weight shared equally
      * by the text fields and half by the {@code additionalClauses} (the semantic fields), or all of it on one side if the other is empty.
-     * A text field's BM25 score is normalized so that no match scores 0 and a full match of the query's tokens about 1: with {@code S}
-     * the query's idf mass in the field, {@code n} the number of its tokens that occur in the field, {@code mu} the field's typical token
-     * mass and {@code ref} the idf mass the field's calibration is defined at, it is divided by {@code sqrt(S * n * mu)} under
-     * {@link IndexSettings.BayesianTextNormalization#QUERY_RARITY} (the default), or by {@code S^gamma * ref^(1 - gamma)} under
-     * {@link IndexSettings.BayesianTextNormalization#IDF_MASS_EXPONENT}, with {@code gamma} the index's
-     * {@link IndexSettings#BAYESIAN_BM25_IDF_MASS_EXPONENT}. The additional clauses must already be normalized the same way and score
-     * non-negatively; each is weighted by its share times its field boost.
+     * A text field's BM25 score is divided by the query's idf mass in the field, so that no match scores 0 and a full match of the
+     * query's tokens about 1. The additional clauses must already be normalized the same way and score non-negatively; each is weighted
+     * by its share times its field boost.
      */
     private Query buildLinearQuery(
         Map<String, Float> fieldNames,
@@ -220,10 +215,6 @@ public class MultiMatchQueryParser extends MatchQueryParser {
         String minimumShouldMatch,
         Map<Query, Float> additionalClauses
     ) throws IOException {
-        final BayesianBM25ShardParameters shardParameters = context.getBayesianBM25Parameters();
-        final IndexSettings.BayesianTextNormalization normalization = context.getIndexSettings()
-            .getValue(IndexSettings.BAYESIAN_BM25_TEXT_NORMALIZATION);
-        final double gamma = context.getIndexSettings().getValue(IndexSettings.BAYESIAN_BM25_IDF_MASS_EXPONENT);
         final List<Query> textQueries = new ArrayList<>();
         final List<Double> textWeights = new ArrayList<>();
         int textFields = 0;
@@ -241,23 +232,15 @@ public class MultiMatchQueryParser extends MatchQueryParser {
                 continue;
             }
 
-            BayesianScoreEstimator.Parameters parameters = textParameters(shardParameters, fieldName, "linear");
             textFields++;
-            QueryMass queryMass = queryIdfMass(fieldName, query);
-            if (queryMass.mass() <= 0) {
+            double mass = queryIdfMass(fieldName, query);
+            if (mass <= 0) {
                 // no query term occurs in the field on this shard, so the field matches nothing; it still takes its share
                 continue;
             }
-            double reference = BayesianBM25ShardParameters.textReferenceMass(parameters.alpha());
-            double normalizer = switch (normalization) {
-                case QUERY_RARITY -> Math.sqrt(
-                    queryMass.mass() * queryMass.tokens() * BayesianBM25ShardParameters.textTokenMass(parameters.alpha())
-                );
-                case IDF_MASS_EXPONENT -> Math.pow(queryMass.mass(), gamma) * Math.pow(reference, 1 - gamma);
-            };
             float boost = entry.getValue() == null ? AbstractQueryBuilder.DEFAULT_BOOST : entry.getValue();
             textQueries.add(query);
-            textWeights.add(boost / normalizer);
+            textWeights.add(boost / mass);
         }
 
         final int semanticFields = additionalClauses.size();
@@ -302,22 +285,14 @@ public class MultiMatchQueryParser extends MatchQueryParser {
     }
 
     /**
-     * A query's idf mass in a field and the number of its tokens that occur in the field.
-     *
-     * @param mass the sum over the query's tokens that occur in the field of the largest score each can contribute
-     * @param tokens the number of the query's tokens that occur in the field
+     * The query's idf mass in a field: the sum over the query's terms that occur in the field of the largest score each can contribute,
+     * in the field similarity's units. A synonym group counts its largest term once; terms under {@code MUST_NOT} are left out.
      */
-    private record QueryMass(double mass, int tokens) {}
-
-    /**
-     * The query's idf mass in a field, in the field similarity's units, the same units the field's calibration is estimated in, and
-     * the number of tokens it sums over. A synonym group counts once, with its largest term; terms under {@code MUST_NOT} are left out.
-     */
-    private QueryMass queryIdfMass(String field, Query query) throws IOException {
+    private double queryIdfMass(String field, Query query) throws IOException {
         final IndexSearcher searcher = context.searcher();
         final CollectionStatistics collectionStatistics = searcher.collectionStatistics(field);
         if (collectionStatistics == null) {
-            return new QueryMass(0, 0);
+            return 0;
         }
         Similarity similarity = searcher.getSimilarity();
         if (similarity instanceof PerFieldSimilarityWrapper perField) {
@@ -346,24 +321,15 @@ public class MultiMatchQueryParser extends MatchQueryParser {
         });
 
         double mass = 0;
-        int tokens = 0;
         for (int i = 0; i < groups.size(); i++) {
             double groupMass = 0;
-            int groupTokens = 0;
             for (Term term : groups.get(i)) {
                 double termMass = largestTermScore(searcher, similarity, collectionStatistics, term);
-                if (synonyms.get(i)) {
-                    groupMass = Math.max(groupMass, termMass);
-                    groupTokens = termMass > 0 ? 1 : groupTokens;
-                } else {
-                    groupMass += termMass;
-                    groupTokens += termMass > 0 ? 1 : 0;
-                }
+                groupMass = synonyms.get(i) ? Math.max(groupMass, termMass) : groupMass + termMass;
             }
             mass += groupMass;
-            tokens += groupTokens;
         }
-        return new QueryMass(mass, tokens);
+        return mass;
     }
 
     /** The largest score a term can contribute, at unbounded term frequency, or 0 if it does not occur in the field. */

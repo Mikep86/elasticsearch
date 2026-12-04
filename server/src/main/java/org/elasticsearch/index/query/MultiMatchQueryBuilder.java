@@ -139,9 +139,8 @@ public final class MultiMatchQueryBuilder extends AbstractQueryBuilder<MultiMatc
 
         /**
          * Sums the fields' normalized scores, half of the weight going to the text fields and half to the semantic fields. Text scores
-         * are normalized by the query's idf mass in the field (see
-         * {@link org.elasticsearch.index.IndexSettings#BAYESIAN_BM25_TEXT_NORMALIZATION}), dense vector scores by the shard's anchors,
-         * so that both score about 1 for a typical strong match
+         * are divided by the query's idf mass in the field and dense vector scores normalized by the shard's anchors, so that both score
+         * about 1 for a typical strong match
          */
         LINEAR(MatchQueryParser.Type.BOOLEAN, 0.0f, new ParseField("linear"));
 

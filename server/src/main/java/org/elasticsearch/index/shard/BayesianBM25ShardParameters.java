@@ -51,20 +51,4 @@ public record BayesianBM25ShardParameters(
     public VectorAnchors anchors(String field) {
         return vectorAnchors.get(field);
     }
-
-    /**
-     * The idf mass of the reference query that a text field's calibration is defined by, recovered from the field's estimated
-     * {@code alpha}, in the field similarity's score units.
-     */
-    public static double textReferenceMass(double alpha) {
-        return BayesianBM25ShardEstimator.textReferenceMass(alpha);
-    }
-
-    /**
-     * The largest score a typical token of a text field contributes, recovered from the field's estimated {@code alpha}, in the field
-     * similarity's score units.
-     */
-    public static double textTokenMass(double alpha) {
-        return BayesianBM25ShardEstimator.textTokenMass(alpha);
-    }
 }
