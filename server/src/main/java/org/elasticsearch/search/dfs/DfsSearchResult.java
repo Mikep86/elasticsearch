@@ -16,6 +16,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.search.SearchPhaseResult;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.internal.ShardSearchContextId;
@@ -30,6 +31,8 @@ import java.util.Map;
 public final class DfsSearchResult extends SearchPhaseResult {
 
     private static final TransportVersion DFS_SEARCH_TIMED_OUT = TransportVersion.fromName("dfs_search_timed_out");
+    // Shares the transport version added for the bayesian multi_match type: only one new transport version is supported per branch.
+    private static final TransportVersion FUSED_LINEAR_RESULTS = TransportVersion.fromName("multi_match_bayesian_type");
 
     private static final Term[] EMPTY_TERMS = new Term[0];
     private static final TermStatistics[] EMPTY_TERM_STATS = new TermStatistics[0];
@@ -37,6 +40,8 @@ public final class DfsSearchResult extends SearchPhaseResult {
     private TermStatistics[] termStatistics;
     private Map<String, CollectionStatistics> fieldStatistics = new HashMap<>();
     private List<DfsKnnResults> knnResults;
+    @Nullable
+    private List<DfsKnnResults> fusedLinearResults;
     private int maxDoc;
     private boolean searchTimedOut;
     private SearchProfileDfsPhaseResult searchProfileDfsPhaseResult;
@@ -61,6 +66,9 @@ public final class DfsSearchResult extends SearchPhaseResult {
         searchProfileDfsPhaseResult = in.readOptionalWriteable(SearchProfileDfsPhaseResult::new);
         if (in.getTransportVersion().supports(DFS_SEARCH_TIMED_OUT)) {
             searchTimedOut = in.readBoolean();
+        }
+        if (in.getTransportVersion().supports(FUSED_LINEAR_RESULTS)) {
+            fusedLinearResults = in.readOptionalCollectionAsList(DfsKnnResults::new);
         }
         readDirectoryMetrics(in);
     }
@@ -125,6 +133,20 @@ public final class DfsSearchResult extends SearchPhaseResult {
         return knnResults;
     }
 
+    public DfsSearchResult fusedLinearResults(@Nullable List<DfsKnnResults> fusedLinearResults) {
+        this.fusedLinearResults = fusedLinearResults;
+        return this;
+    }
+
+    /**
+     * The offset vector scores of this shard's fused [linear] window, one entry per semantic clause, or {@code null} if the search has
+     * no fused query.
+     */
+    @Nullable
+    public List<DfsKnnResults> fusedLinearResults() {
+        return fusedLinearResults;
+    }
+
     public SearchProfileDfsPhaseResult searchProfileDfsPhaseResult() {
         return searchProfileDfsPhaseResult;
     }
@@ -144,6 +166,9 @@ public final class DfsSearchResult extends SearchPhaseResult {
         out.writeOptionalWriteable(searchProfileDfsPhaseResult);
         if (out.getTransportVersion().supports(DFS_SEARCH_TIMED_OUT)) {
             out.writeBoolean(searchTimedOut);
+        }
+        if (out.getTransportVersion().supports(FUSED_LINEAR_RESULTS)) {
+            out.writeOptionalCollection(fusedLinearResults);
         }
         writeDirectoryMetrics(out);
     }

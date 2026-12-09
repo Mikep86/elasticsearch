@@ -23,6 +23,9 @@ public abstract class ScoreNormalizer {
         } else if (IdentityScoreNormalizer.NAME.equalsIgnoreCase(normalizer)) {
             return IdentityScoreNormalizer.INSTANCE;
 
+        } else if (FusedScoreNormalizer.NAME.equalsIgnoreCase(normalizer)) {
+            return FusedScoreNormalizer.INSTANCE;
+
         } else {
             throw new IllegalArgumentException("Unknown normalizer [" + normalizer + "]");
         }

@@ -30,6 +30,7 @@ import org.elasticsearch.search.dfs.DfsKnnResults;
 import org.elasticsearch.search.dfs.DfsSearchResult;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.ShardSearchRequest;
+import org.elasticsearch.search.vectors.FusedLinearQueryBuilder;
 import org.elasticsearch.search.vectors.KnnScoreDocQueryBuilder;
 import org.elasticsearch.search.vectors.RescoreVectorBuilder;
 import org.elasticsearch.transport.Transport;
@@ -49,6 +50,9 @@ class SearchDfsQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<DfsSe
     // Set by DfsQueryPhase after the DFS round completes; used to apply per-shard KNN rewrites
     // in buildShardSearchRequest for all subsequent phases (query, fetch, rank feature).
     List<DfsKnnResults> knnResults;
+    // Set by DfsQueryPhase after the DFS round completes: each shard's normalized fused [linear] window scores, by shard index, sent
+    // with the shard's requests for all subsequent phases.
+    Map<Integer, List<ScoreDoc[]>> fusedLinearResults;
 
     SearchDfsQueryThenFetchAsyncAction(
         Logger logger,
@@ -146,6 +150,13 @@ class SearchDfsQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<DfsSe
         ShardSearchRequest shardSearchRequest = super.buildShardSearchRequest(shardIt, shardIndex);
         if (knnResults != null) {
             rewriteShardSearchRequest(knnResults, shardSearchRequest);
+        }
+        if (fusedLinearResults != null) {
+            List<ScoreDoc[]> shardScores = fusedLinearResults.get(shardIndex);
+            SearchSourceBuilder source = shardSearchRequest.source();
+            if (shardScores != null && source != null && source.query() instanceof FusedLinearQueryBuilder fused) {
+                shardSearchRequest.source(source.shallowCopy().query(fused.withScores(shardScores)));
+            }
         }
         return shardSearchRequest;
     }

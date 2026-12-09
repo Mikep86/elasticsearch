@@ -11,14 +11,17 @@ import org.apache.lucene.search.BayesianScoreEstimator;
 import org.apache.lucene.search.BayesianScoreQuery;
 import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.join.ScoreMode;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.DenseVectorFieldType;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.DisMaxQueryBuilder;
 import org.elasticsearch.index.query.MultiMatchQueryBuilder;
+import org.elasticsearch.index.query.NestedQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.QueryShardException;
@@ -27,6 +30,10 @@ import org.elasticsearch.index.shard.BayesianBM25ShardParameters;
 import org.elasticsearch.inference.InferenceResults;
 import org.elasticsearch.inference.InferenceStringGroup;
 import org.elasticsearch.search.internal.MaxClauseCountQueryVisitor;
+import org.elasticsearch.search.vectors.ExactKnnQueryBuilder;
+import org.elasticsearch.search.vectors.FusedLinearWindows;
+import org.elasticsearch.search.vectors.FusedSemanticClause;
+import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.xpack.inference.mapper.SemanticTextField;
 
 import java.io.IOException;
@@ -194,11 +201,18 @@ public class InterceptedInferenceMultiMatchQueryBuilder extends InterceptedInfer
 
         Map<String, Float> inferenceFields = getQueryFields(context).inferenceFields();
         BayesianBM25ShardParameters shardParameters = context.getBayesianBM25Parameters();
+        FusedLinearWindows fusedLinearWindows = context.fusedLinearWindows();
+        boolean fusedWindow = originalQuery.type() == MultiMatchQueryBuilder.Type.LINEAR
+            && fusedLinearWindows != null
+            && fusedLinearWindows.building();
         Map<Query, Float> semanticClauses = new LinkedHashMap<>();
         for (Map.Entry<String, QueryBuilder> entry : semanticQueries.entrySet()) {
             String field = entry.getKey();
             Query query = entry.getValue().toQuery(context, queryVisitor);
-            semanticClauses.put(semanticClause(context, field, query, shardParameters), inferenceFields.get(field));
+            Query clause = fusedWindow
+                ? fusedSemanticClause(context, field, entry.getValue(), query, shardParameters, fusedLinearWindows)
+                : semanticClause(context, field, query, shardParameters);
+            semanticClauses.put(clause, inferenceFields.get(field));
         }
         return originalQuery.toFusedQuery(context, queryVisitor, semanticQueries.keySet(), semanticClauses);
     }
@@ -252,6 +266,49 @@ public class InterceptedInferenceMultiMatchQueryBuilder extends InterceptedInfer
                 "[" + type + "] queries are not fused"
             );
         };
+    }
+
+    /**
+     * A semantic field's clause in a fused [linear] window: its kNN query, an exact query that scores any document with the same
+     * fidelity, and the query's typical score against the shard's documents, from the field's vector moments.
+     */
+    private Query fusedSemanticClause(
+        SearchExecutionContext context,
+        String field,
+        QueryBuilder semanticQuery,
+        Query knnQuery,
+        @Nullable BayesianBM25ShardParameters shardParameters,
+        FusedLinearWindows windows
+    ) throws IOException {
+        if (semanticQuery instanceof NestedQueryBuilder nested && nested.query() instanceof KnnVectorQueryBuilder knn) {
+            String embeddingsField = SemanticTextField.getEmbeddingsFieldName(field);
+            BayesianBM25ShardParameters.VectorMoments moments = shardParameters == null ? null : shardParameters.moments(embeddingsField);
+            if (moments == null || context.getFieldType(embeddingsField) instanceof DenseVectorFieldType == false) {
+                throw new QueryShardException(
+                    context,
+                    "the [fused] normalizer has no vector moments for field ["
+                        + field
+                        + "] on this shard; they are estimated for float dense embeddings only, after the first merge"
+                );
+            }
+            DenseVectorFieldType fieldType = (DenseVectorFieldType) context.getFieldType(embeddingsField);
+            float typicalScore = FusedSemanticClause.typicalScore(fieldType.getSimilarity(), knn.queryVector().asFloatVector(), moments);
+            QueryBuilder exact = new NestedQueryBuilder(
+                nested.path(),
+                new ExactKnnQueryBuilder(
+                    knn.queryVector(),
+                    knn.getFieldName(),
+                    knn.getVectorSimilarity(),
+                    knn.rescoreVectorBuilder() == null ? null : knn.rescoreVectorBuilder().oversample()
+                ),
+                ScoreMode.Max
+            );
+            // A scratch visitor: the exact query only scores documents the kNN query or the text already account for
+            Query exactQuery = exact.toQuery(context, new MaxClauseCountQueryVisitor(Integer.MAX_VALUE));
+            return FusedSemanticClause.register(knnQuery, exactQuery, typicalScore, windows);
+        }
+        // No embeddings indexed yet, so the clause matches nothing
+        return knnQuery;
     }
 
     /** Whether the type fuses the semantic clauses with the lexical fields in {@link #doToQuery}. */

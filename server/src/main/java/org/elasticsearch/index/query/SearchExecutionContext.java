@@ -77,6 +77,7 @@ import org.elasticsearch.search.lookup.LeafFieldLookupProvider;
 import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.search.lookup.SourceFilter;
 import org.elasticsearch.search.lookup.SourceProvider;
+import org.elasticsearch.search.vectors.FusedLinearWindows;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 
@@ -166,6 +167,8 @@ public class SearchExecutionContext extends QueryRewriteContext {
     private final ConcurrentMap<AutomatonKey, SharedAutomaton> sharedAutomata = new ConcurrentHashMap<>();
     private final List<Releasable> queryConstructionReleasables = new ArrayList<>();
     private Supplier<BayesianBM25ShardParameters> bayesianBM25Parameters = () -> null;
+    @Nullable
+    private FusedLinearWindows fusedLinearWindows;
 
     public SearchExecutionContext(
         int shardId,
@@ -262,6 +265,7 @@ public class SearchExecutionContext extends QueryRewriteContext {
         this.sliceSelection = source.sliceSelection;
         this.fieldVisibilityPredicate = source.fieldVisibilityPredicate;
         this.bayesianBM25Parameters = source.bayesianBM25Parameters;
+        this.fusedLinearWindows = source.fusedLinearWindows;
     }
 
     private SearchExecutionContext(
@@ -798,6 +802,18 @@ public class SearchExecutionContext extends QueryRewriteContext {
     @Nullable
     public BayesianBM25ShardParameters getBayesianBM25Parameters() {
         return bayesianBM25Parameters.get();
+    }
+
+    /**
+     * Returns the state of this shard request's fused [linear] query, or {@code null} if the request set none.
+     */
+    @Nullable
+    public FusedLinearWindows fusedLinearWindows() {
+        return fusedLinearWindows;
+    }
+
+    public void setFusedLinearWindows(FusedLinearWindows fusedLinearWindows) {
+        this.fusedLinearWindows = Objects.requireNonNull(fusedLinearWindows);
     }
 
     /**

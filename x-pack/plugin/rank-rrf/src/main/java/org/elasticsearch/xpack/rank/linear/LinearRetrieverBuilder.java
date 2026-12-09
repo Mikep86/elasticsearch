@@ -137,14 +137,18 @@ public final class LinearRetrieverBuilder extends CompoundRetrieverBuilder<Linea
         return DEFAULT_NORMALIZER;
     }
 
-    public static LinearRetrieverBuilder fromXContent(XContentParser parser, RetrieverParserContext context) throws IOException {
+    public static RetrieverBuilder fromXContent(XContentParser parser, RetrieverParserContext context) throws IOException {
         if (context.clusterSupportsFeature(LINEAR_RETRIEVER_SUPPORTED) == false) {
             throw new ParsingException(parser.getTokenLocation(), "unknown retriever [" + NAME + "]");
         }
         if (RRFRankPlugin.LINEAR_RETRIEVER_FEATURE.check(XPackPlugin.getSharedLicenseState()) == false) {
             throw LicenseUtils.newComplianceException("linear retriever");
         }
-        return PARSER.apply(parser, context);
+        LinearRetrieverBuilder linear = PARSER.apply(parser, context);
+        if (linear.normalizer instanceof FusedScoreNormalizer) {
+            return FusedLinearRetrieverBuilder.from(linear.fields, linear.query, linear);
+        }
+        return linear;
     }
 
     LinearRetrieverBuilder(List<RetrieverSource> innerRetrievers, int rankWindowSize) {
@@ -185,6 +189,21 @@ public final class LinearRetrieverBuilder extends CompoundRetrieverBuilder<Linea
         this.normalizers = new ScoreNormalizer[normalizers.length];
         for (int i = 0; i < normalizers.length; i++) {
             this.normalizers[i] = resolveNormalizer(normalizers[i], normalizer);
+            if (this.normalizers[i] instanceof FusedScoreNormalizer) {
+                throw new IllegalArgumentException(
+                    "["
+                        + NAME
+                        + "] the ["
+                        + FusedScoreNormalizer.NAME
+                        + "] normalizer is only supported as the top-level ["
+                        + NORMALIZER_FIELD.getPreferredName()
+                        + "] with ["
+                        + QUERY_FIELD.getPreferredName()
+                        + "], not with ["
+                        + RETRIEVERS_FIELD.getPreferredName()
+                        + "]"
+                );
+            }
         }
     }
 

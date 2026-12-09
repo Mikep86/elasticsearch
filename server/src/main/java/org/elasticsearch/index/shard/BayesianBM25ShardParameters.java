@@ -23,7 +23,8 @@ import java.util.Set;
 public record BayesianBM25ShardParameters(
     Set<String> segmentNames,
     Map<String, BayesianScoreEstimator.Parameters> byField,
-    Map<String, VectorAnchors> vectorAnchors
+    Map<String, VectorAnchors> vectorAnchors,
+    Map<String, VectorMoments> vectorMoments
 ) {
 
     /**
@@ -34,10 +35,22 @@ public record BayesianBM25ShardParameters(
      */
     public record VectorAnchors(double random, double positive) {}
 
+    /**
+     * Moments of all live vectors of a dense vector field on the shard, from which a query's typical score against the shard's
+     * documents follows without scoring them.
+     *
+     * @param mean the mean vector
+     * @param normalizedMean the mean of the unit-length vectors
+     * @param meanSquaredNorm the mean squared norm of the vectors
+     * @param count the number of vectors
+     */
+    public record VectorMoments(float[] mean, float[] normalizedMean, double meanSquaredNorm, long count) {}
+
     public BayesianBM25ShardParameters {
         segmentNames = Set.copyOf(segmentNames);
         byField = Map.copyOf(byField);
         vectorAnchors = Map.copyOf(vectorAnchors);
+        vectorMoments = Map.copyOf(vectorMoments);
     }
 
     /** Returns the parameters estimated for the field, or {@code null} if there are none. */
@@ -50,5 +63,11 @@ public record BayesianBM25ShardParameters(
     @Nullable
     public VectorAnchors anchors(String field) {
         return vectorAnchors.get(field);
+    }
+
+    /** Returns the moments of the dense vector field's vectors, or {@code null} if there are none. */
+    @Nullable
+    public VectorMoments moments(String field) {
+        return vectorMoments.get(field);
     }
 }

@@ -222,6 +222,7 @@ class BayesianBM25ShardEstimator implements ReferenceManager.RefreshListener {
             final Set<String> segmentNames = mergedSegmentNames(searcher);
             final Map<String, BayesianScoreEstimator.Parameters> byField = new HashMap<>();
             final Map<String, BayesianBM25ShardParameters.VectorAnchors> vectorAnchors = new HashMap<>();
+            final Map<String, BayesianBM25ShardParameters.VectorMoments> vectorMoments = new HashMap<>();
             // Vector fields first: their sampled documents' nearest neighbors anchor the text fields' midpoints
             final Map<Integer, Set<Integer>> vectorNeighbors = new HashMap<>();
             for (MappedFieldType fieldType : semanticEmbeddingFields()) {
@@ -233,6 +234,10 @@ class BayesianBM25ShardEstimator implements ReferenceManager.RefreshListener {
                             vectorParameters = estimate == null ? null : estimate.parameters();
                             if (estimate != null && estimate.anchors() != null) {
                                 vectorAnchors.put(fieldType.name(), estimate.anchors());
+                            }
+                            BayesianBM25ShardParameters.VectorMoments moments = vectorMoments(searcher, dense.name());
+                            if (moments != null) {
+                                vectorMoments.put(fieldType.name(), moments);
                             }
                         }
                         case SparseVectorFieldType sparse -> vectorParameters = estimateSparse(searcher, sparse);
@@ -257,7 +262,7 @@ class BayesianBM25ShardEstimator implements ReferenceManager.RefreshListener {
                     logger.warn("[{}] failed to estimate Bayesian BM25 parameters for field [{}]", shardId, field, e);
                 }
             }
-            parameters = new BayesianBM25ShardParameters(segmentNames, byField, vectorAnchors);
+            parameters = new BayesianBM25ShardParameters(segmentNames, byField, vectorAnchors, vectorMoments);
         }
     }
 
@@ -793,6 +798,56 @@ class BayesianBM25ShardEstimator implements ReferenceManager.RefreshListener {
         @Nullable BayesianScoreEstimator.Parameters parameters,
         @Nullable BayesianBM25ShardParameters.VectorAnchors anchors
     ) {}
+
+    /**
+     * The moments of every live vector of a dense float vector field, or {@code null} if the field has no live vectors on this shard.
+     */
+    @Nullable
+    private static BayesianBM25ShardParameters.VectorMoments vectorMoments(Engine.Searcher searcher, String field) throws IOException {
+        double[] sum = null;
+        double[] normalizedSum = null;
+        double squaredNormSum = 0;
+        long count = 0;
+        for (LeafReaderContext leaf : searcher.getIndexReader().leaves()) {
+            final FloatVectorValues values = leaf.reader().getFloatVectorValues(field);
+            if (values == null) {
+                continue;
+            }
+            if (sum == null) {
+                sum = new double[values.dimension()];
+                normalizedSum = new double[values.dimension()];
+            }
+            final Bits liveDocs = leaf.reader().getLiveDocs();
+            final KnnVectorValues.DocIndexIterator iterator = values.iterator();
+            for (int doc = iterator.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = iterator.nextDoc()) {
+                if (liveDocs != null && liveDocs.get(doc) == false) {
+                    continue;
+                }
+                final float[] vector = values.vectorValue(iterator.index());
+                double squaredNorm = 0;
+                for (float component : vector) {
+                    squaredNorm += (double) component * component;
+                }
+                final double inverseNorm = squaredNorm > 0 ? 1 / Math.sqrt(squaredNorm) : 0;
+                for (int i = 0; i < vector.length; i++) {
+                    sum[i] += vector[i];
+                    normalizedSum[i] += vector[i] * inverseNorm;
+                }
+                squaredNormSum += squaredNorm;
+                count++;
+            }
+        }
+        if (count == 0) {
+            return null;
+        }
+        final float[] mean = new float[sum.length];
+        final float[] normalizedMean = new float[sum.length];
+        for (int i = 0; i < sum.length; i++) {
+            mean[i] = (float) (sum[i] / count);
+            normalizedMean[i] = (float) (normalizedSum[i] / count);
+        }
+        return new BayesianBM25ShardParameters.VectorMoments(mean, normalizedMean, squaredNormSum / count, count);
+    }
 
     /**
      * The anchors of a dense vector field: the mean score of the positives (the nearest neighbors) and of the random documents, or

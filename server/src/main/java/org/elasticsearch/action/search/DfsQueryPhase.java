@@ -27,6 +27,7 @@ import org.elasticsearch.search.query.QuerySearchRequest;
 import org.elasticsearch.transport.Transport;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -78,6 +79,7 @@ class DfsQueryPhase extends SearchPhase {
         );
 
         context.knnResults = mergeKnnResults(context.getRequest(), searchResults);
+        context.fusedLinearResults = normalizeFusedLinearResults(searchResults);
         for (final DfsSearchResult dfsResult : searchResults) {
             final SearchShardTarget shardTarget = dfsResult.getSearchShardTarget();
             final int shardIndex = dfsResult.getShardIndex();
@@ -194,6 +196,55 @@ class DfsQueryPhase extends SearchPhase {
             }
         }
         return mergedResults;
+    }
+
+    /**
+     * Divides every shard's fused [linear] window scores by each semantic field's highest score over all shards, so that the windows of
+     * different shards score on one scale. Each shard keeps its own window documents.
+     *
+     * @return the normalized scores by shard index, or {@code null} if no shard collected any
+     */
+    static Map<Integer, List<ScoreDoc[]>> normalizeFusedLinearResults(List<DfsSearchResult> dfsSearchResults) {
+        float[] maxima = null;
+        for (DfsSearchResult dfsSearchResult : dfsSearchResults) {
+            List<DfsKnnResults> results = dfsSearchResult.fusedLinearResults();
+            if (results == null) {
+                continue;
+            }
+            if (maxima == null) {
+                maxima = new float[results.size()];
+            } else if (maxima.length != results.size()) {
+                throw new IllegalStateException(
+                    "shards collected fused [linear] scores for [" + maxima.length + "] and [" + results.size() + "] semantic fields"
+                );
+            }
+            for (int i = 0; i < maxima.length; i++) {
+                for (ScoreDoc doc : results.get(i).scoreDocs()) {
+                    maxima[i] = Math.max(maxima[i], doc.score);
+                }
+            }
+        }
+        if (maxima == null) {
+            return null;
+        }
+        Map<Integer, List<ScoreDoc[]>> normalized = new HashMap<>();
+        for (DfsSearchResult dfsSearchResult : dfsSearchResults) {
+            List<DfsKnnResults> results = dfsSearchResult.fusedLinearResults();
+            if (results == null) {
+                continue;
+            }
+            List<ScoreDoc[]> shardScores = new ArrayList<>(results.size());
+            for (int i = 0; i < results.size(); i++) {
+                float max = maxima[i];
+                shardScores.add(
+                    Arrays.stream(results.get(i).scoreDocs())
+                        .map(doc -> new ScoreDoc(doc.doc, max > 0 ? Math.min(doc.score / max, 1f) : 0f))
+                        .toArray(ScoreDoc[]::new)
+                );
+            }
+            normalized.put(dfsSearchResult.getShardIndex(), shardScores);
+        }
+        return normalized;
     }
 
     private static AggregatedDfs aggregateDfs(Collection<DfsSearchResult> results) {

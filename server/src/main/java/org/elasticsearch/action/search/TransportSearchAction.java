@@ -111,6 +111,7 @@ import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.profile.SearchProfileResults;
 import org.elasticsearch.search.profile.SearchProfileShardResult;
 import org.elasticsearch.search.scheduling.QueryScheduler;
+import org.elasticsearch.search.vectors.FusedLinearQueryBuilder;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
@@ -919,6 +920,13 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     static void adjustSearchType(SearchRequest searchRequest, boolean singleShard) {
         // if there's a kNN search, always use DFS_QUERY_THEN_FETCH
         if (searchRequest.hasKnnSearch()) {
+            searchRequest.searchType(DFS_QUERY_THEN_FETCH);
+            return;
+        }
+
+        // a fused [linear] query collects its window's vector scores in the DFS phase, so that the coordinator can normalize them across
+        // shards and send each shard its scores
+        if (searchRequest.source() != null && searchRequest.source().query() instanceof FusedLinearQueryBuilder) {
             searchRequest.searchType(DFS_QUERY_THEN_FETCH);
             return;
         }
