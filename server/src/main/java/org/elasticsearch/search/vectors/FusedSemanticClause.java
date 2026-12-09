@@ -20,6 +20,8 @@ import org.apache.lucene.search.Weight;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.shard.BayesianBM25ShardParameters;
 
+import java.io.IOException;
+
 /**
  * A semantic field's clause in a fused [linear] query. It rewrites to the normalized window scores the coordinator sent for it, and to
  * no match without them, as in the DFS phase, where the shard collects its window. It carries what the DFS phase needs to score the
@@ -50,8 +52,8 @@ public final class FusedSemanticClause extends Query {
     }
 
     @Override
-    public Query rewrite(IndexSearcher searcher) {
-        ScoreDoc[] scores = windows.scores(index);
+    public Query rewrite(IndexSearcher searcher) throws IOException {
+        ScoreDoc[] scores = windows.scores(index, searcher);
         if (scores == null || scores.length == 0) {
             return new MatchNoDocsQuery("no fused [linear] window scores for this semantic field");
         }

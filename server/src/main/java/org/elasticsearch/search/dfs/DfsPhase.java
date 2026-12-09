@@ -10,8 +10,6 @@
 package org.elasticsearch.search.dfs;
 
 import org.apache.lucene.index.Term;
-import org.apache.lucene.search.BooleanClause;
-import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.CollectionStatistics;
 import org.apache.lucene.search.Collector;
 import org.apache.lucene.search.CollectorManager;
@@ -39,7 +37,6 @@ import org.elasticsearch.search.query.SearchTimeoutException;
 import org.elasticsearch.search.rescore.RescoreContext;
 import org.elasticsearch.search.vectors.FusedLinearWindows;
 import org.elasticsearch.search.vectors.FusedSemanticClause;
-import org.elasticsearch.search.vectors.KnnScoreDocQuery;
 import org.elasticsearch.search.vectors.KnnSearchBuilder;
 import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.search.vectors.QueryProfilerProvider;
@@ -52,7 +49,6 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.IntStream;
 
 import static org.elasticsearch.index.query.AbstractQueryBuilder.DEFAULT_BOOST;
 
@@ -76,7 +72,7 @@ public class DfsPhase {
             }
 
             if (context.dfsResult().searchTimedOut() == false) {
-                collectFusedLinearWindow(context, timeoutRunnable);
+                collectFusedLinearHits(context, timeoutRunnable);
             }
 
             if (context.getProfilers() != null) {
@@ -284,29 +280,30 @@ public class DfsPhase {
     }
 
     /**
-     * Collects the offset vector scores of the search's fused [linear] window on this shard: the shard's top documents for the whole
-     * query with the vector scores left out, plus each semantic field's kNN hits. The coordinator normalizes them across shards.
+     * Collects each fused [linear] semantic field's kNN hits on this shard, with their scores minus the query's typical score, floored at
+     * 0. The coordinator normalizes them across shards; the lexical window is picked in the query phase, with the aggregated term
+     * statistics.
      */
-    static void collectFusedLinearWindow(SearchContext context, Runnable timeoutRunnable) throws IOException {
+    static void collectFusedLinearHits(SearchContext context, Runnable timeoutRunnable) throws IOException {
         FusedLinearWindows windows = context.getSearchExecutionContext().fusedLinearWindows();
         if (windows == null || windows.clauses().isEmpty()) {
             return;
         }
-        int windowSize = context.from() + context.size();
-        for (RescoreContext rescoreContext : context.rescore()) {
-            windowSize = Math.max(windowSize, rescoreContext.getWindowSize());
-        }
-        windowSize = Math.max(windowSize, 1);
         if (timeoutRunnable != null) {
             context.searcher().addQueryCancellation(timeoutRunnable);
         }
         try {
             ContextIndexSearcher searcher = context.searcher();
-            // Without window scores the semantic clauses match nothing, so this is the whole query's lexical top
-            ScoreDoc[] window = searcher.search(context.rewrittenQuery(), windowSize).scoreDocs;
             List<DfsKnnResults> results = new ArrayList<>(windows.clauses().size());
             for (FusedSemanticClause clause : windows.clauses()) {
-                results.add(new DfsKnnResults(null, windowScores(searcher, clause, window, windowSize)));
+                // kNN returns at most k = max(size, 10) hits, which never exceeds max(windowSize, 10)
+                ScoreDoc[] hits = searcher.search(clause.knnQuery(), Math.max(windows.windowSize(), 10)).scoreDocs;
+                // The kNN query scores with the same similarity, precision and oversample as the exact query that scores the window
+                for (ScoreDoc hit : hits) {
+                    hit.score = Math.max(hit.score - clause.typicalScore(), 0f);
+                }
+                Arrays.sort(hits, Comparator.comparingInt(doc -> doc.doc));
+                results.add(new DfsKnnResults(null, hits));
             }
             if (searcher.timeExceeded()) {
                 searcher.throwTimeExceededException();
@@ -320,33 +317,6 @@ public class DfsPhase {
                 context.searcher().removeQueryCancellation(timeoutRunnable);
             }
         }
-    }
-
-    /**
-     * The exact vector scores of the window's documents and the clause's kNN hits, minus the query's typical score and floored at 0,
-     * in doc id order. Documents without a vector are left out.
-     */
-    private static ScoreDoc[] windowScores(ContextIndexSearcher searcher, FusedSemanticClause clause, ScoreDoc[] window, int windowSize)
-        throws IOException {
-        // kNN returns at most k = max(size, 10) hits, which never exceeds max(windowSize, 10)
-        ScoreDoc[] hits = searcher.search(clause.knnQuery(), Math.max(windowSize, 10)).scoreDocs;
-        int[] docs = IntStream.concat(Arrays.stream(window).mapToInt(d -> d.doc), Arrays.stream(hits).mapToInt(d -> d.doc))
-            .sorted()
-            .distinct()
-            .toArray();
-        if (docs.length == 0) {
-            return new ScoreDoc[0];
-        }
-        ScoreDoc[] union = Arrays.stream(docs).mapToObj(doc -> new ScoreDoc(doc, 0f)).toArray(ScoreDoc[]::new);
-        Query exact = new BooleanQuery.Builder().add(clause.exactQuery(), BooleanClause.Occur.MUST)
-            .add(new KnnScoreDocQuery(union, searcher.getIndexReader()), BooleanClause.Occur.FILTER)
-            .build();
-        ScoreDoc[] scored = searcher.search(exact, docs.length).scoreDocs;
-        for (ScoreDoc doc : scored) {
-            doc.score = Math.max(doc.score - clause.typicalScore(), 0f);
-        }
-        Arrays.sort(scored, Comparator.comparingInt(doc -> doc.doc));
-        return scored;
     }
 
     static DfsKnnResults singleKnnSearch(Query knnQuery, int k, Profilers profilers, ContextIndexSearcher searcher, String nestedPath)

@@ -50,9 +50,10 @@ class SearchDfsQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<DfsSe
     // Set by DfsQueryPhase after the DFS round completes; used to apply per-shard KNN rewrites
     // in buildShardSearchRequest for all subsequent phases (query, fetch, rank feature).
     List<DfsKnnResults> knnResults;
-    // Set by DfsQueryPhase after the DFS round completes: each shard's normalized fused [linear] window scores, by shard index, sent
-    // with the shard's requests for all subsequent phases.
+    // Set by DfsQueryPhase after the DFS round completes: each shard's normalized fused [linear] kNN hit scores, by shard index, and
+    // each semantic field's highest score over all shards, sent with the shard's requests for all subsequent phases.
     Map<Integer, List<ScoreDoc[]>> fusedLinearResults;
+    float[] fusedLinearMaxima;
 
     SearchDfsQueryThenFetchAsyncAction(
         Logger logger,
@@ -155,7 +156,7 @@ class SearchDfsQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<DfsSe
             List<ScoreDoc[]> shardScores = fusedLinearResults.get(shardIndex);
             SearchSourceBuilder source = shardSearchRequest.source();
             if (shardScores != null && source != null && source.query() instanceof FusedLinearQueryBuilder fused) {
-                shardSearchRequest.source(source.shallowCopy().query(fused.withScores(shardScores)));
+                shardSearchRequest.source(source.shallowCopy().query(fused.withScores(shardScores, fusedLinearMaxima)));
             }
         }
         return shardSearchRequest;

@@ -79,7 +79,8 @@ class DfsQueryPhase extends SearchPhase {
         );
 
         context.knnResults = mergeKnnResults(context.getRequest(), searchResults);
-        context.fusedLinearResults = normalizeFusedLinearResults(searchResults);
+        context.fusedLinearMaxima = fusedLinearMaxima(searchResults);
+        context.fusedLinearResults = normalizeFusedLinearResults(searchResults, context.fusedLinearMaxima);
         for (final DfsSearchResult dfsResult : searchResults) {
             final SearchShardTarget shardTarget = dfsResult.getSearchShardTarget();
             final int shardIndex = dfsResult.getShardIndex();
@@ -199,12 +200,9 @@ class DfsQueryPhase extends SearchPhase {
     }
 
     /**
-     * Divides every shard's fused [linear] window scores by each semantic field's highest score over all shards, so that the windows of
-     * different shards score on one scale. Each shard keeps its own window documents.
-     *
-     * @return the normalized scores by shard index, or {@code null} if no shard collected any
+     * Each fused [linear] semantic field's highest kNN hit score over all shards, or {@code null} if no shard collected any.
      */
-    static Map<Integer, List<ScoreDoc[]>> normalizeFusedLinearResults(List<DfsSearchResult> dfsSearchResults) {
+    static float[] fusedLinearMaxima(List<DfsSearchResult> dfsSearchResults) {
         float[] maxima = null;
         for (DfsSearchResult dfsSearchResult : dfsSearchResults) {
             List<DfsKnnResults> results = dfsSearchResult.fusedLinearResults();
@@ -224,6 +222,16 @@ class DfsQueryPhase extends SearchPhase {
                 }
             }
         }
+        return maxima;
+    }
+
+    /**
+     * Divides every shard's fused [linear] kNN hit scores by each semantic field's highest score over all shards, so that the hits of
+     * different shards score on one scale.
+     *
+     * @return the normalized scores by shard index, or {@code null} if no shard collected any
+     */
+    static Map<Integer, List<ScoreDoc[]>> normalizeFusedLinearResults(List<DfsSearchResult> dfsSearchResults, float[] maxima) {
         if (maxima == null) {
             return null;
         }

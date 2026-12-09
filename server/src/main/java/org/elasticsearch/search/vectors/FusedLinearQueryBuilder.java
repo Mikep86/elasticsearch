@@ -48,19 +48,27 @@ public class FusedLinearQueryBuilder extends AbstractQueryBuilder<FusedLinearQue
     private final List<QueryBuilder> filters;
     @Nullable
     private final List<ScoreDoc[]> scores;
+    @Nullable
+    private final float[] maxima;
 
     /**
      * @param query the [linear] multi_match query, or what it rewrote to
      * @param filters queries every document must match, without scoring
      */
     public FusedLinearQueryBuilder(QueryBuilder query, List<QueryBuilder> filters) {
-        this(query, filters, null);
+        this(query, filters, null, null);
     }
 
-    private FusedLinearQueryBuilder(QueryBuilder query, List<QueryBuilder> filters, @Nullable List<ScoreDoc[]> scores) {
+    private FusedLinearQueryBuilder(
+        QueryBuilder query,
+        List<QueryBuilder> filters,
+        @Nullable List<ScoreDoc[]> scores,
+        @Nullable float[] maxima
+    ) {
         this.query = Objects.requireNonNull(query);
         this.filters = List.copyOf(filters);
         this.scores = scores == null ? null : List.copyOf(scores);
+        this.maxima = maxima;
     }
 
     public FusedLinearQueryBuilder(StreamInput in) throws IOException {
@@ -68,11 +76,15 @@ public class FusedLinearQueryBuilder extends AbstractQueryBuilder<FusedLinearQue
         this.query = in.readNamedWriteable(QueryBuilder.class);
         this.filters = in.readNamedWriteableCollectionAsList(QueryBuilder.class);
         this.scores = in.readOptionalCollectionAsList(i -> i.readArray(Lucene::readScoreDoc, ScoreDoc[]::new));
+        this.maxima = in.readOptionalFloatArray();
     }
 
-    /** A copy carrying one shard's normalized window scores, one array per semantic clause in the order the shard built them. */
-    public FusedLinearQueryBuilder withScores(List<ScoreDoc[]> scores) {
-        return new FusedLinearQueryBuilder(query, filters, scores).boost(boost()).queryName(queryName());
+    /**
+     * A copy carrying one shard's normalized kNN hit scores, one array per semantic clause in the order the shard built them, and each
+     * clause's highest offset score over all shards.
+     */
+    public FusedLinearQueryBuilder withScores(List<ScoreDoc[]> scores, float[] maxima) {
+        return new FusedLinearQueryBuilder(query, filters, scores, maxima).boost(boost()).queryName(queryName());
     }
 
     @Override
@@ -80,6 +92,7 @@ public class FusedLinearQueryBuilder extends AbstractQueryBuilder<FusedLinearQue
         out.writeNamedWriteable(query);
         out.writeNamedWriteableCollection(filters);
         out.writeOptionalCollection(scores, (o, docs) -> o.writeArray(Lucene::writeScoreDoc, docs));
+        out.writeOptionalFloatArray(maxima);
     }
 
     @Override
@@ -110,7 +123,7 @@ public class FusedLinearQueryBuilder extends AbstractQueryBuilder<FusedLinearQue
         if (changed == false) {
             return this;
         }
-        return new FusedLinearQueryBuilder(rewrittenQuery, rewrittenFilters, scores).boost(boost()).queryName(queryName());
+        return new FusedLinearQueryBuilder(rewrittenQuery, rewrittenFilters, scores, maxima).boost(boost()).queryName(queryName());
     }
 
     @Override
@@ -118,7 +131,7 @@ public class FusedLinearQueryBuilder extends AbstractQueryBuilder<FusedLinearQue
         if (context.fusedLinearWindows() != null) {
             throw new IllegalArgumentException("a search request supports only one fused [linear] query");
         }
-        FusedLinearWindows windows = new FusedLinearWindows(scores);
+        FusedLinearWindows windows = new FusedLinearWindows(scores, maxima);
         context.setFusedLinearWindows(windows);
 
         Query inner;
@@ -141,7 +154,10 @@ public class FusedLinearQueryBuilder extends AbstractQueryBuilder<FusedLinearQue
 
     @Override
     protected boolean doEquals(FusedLinearQueryBuilder other) {
-        return query.equals(other.query) && filters.equals(other.filters) && scoresEqual(scores, other.scores);
+        return query.equals(other.query)
+            && filters.equals(other.filters)
+            && scoresEqual(scores, other.scores)
+            && Arrays.equals(maxima, other.maxima);
     }
 
     private static boolean scoresEqual(@Nullable List<ScoreDoc[]> a, @Nullable List<ScoreDoc[]> b) {
@@ -168,7 +184,7 @@ public class FusedLinearQueryBuilder extends AbstractQueryBuilder<FusedLinearQue
 
     @Override
     protected int doHashCode() {
-        int hash = Objects.hash(query, filters);
+        int hash = 31 * Objects.hash(query, filters) + Arrays.hashCode(maxima);
         if (scores != null) {
             for (ScoreDoc[] docs : scores) {
                 hash = 31 * hash + Arrays.hashCode(Arrays.stream(docs).mapToInt(doc -> doc.doc).toArray());

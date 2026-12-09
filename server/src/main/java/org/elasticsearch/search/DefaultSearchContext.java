@@ -85,6 +85,7 @@ import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.slice.SliceBuilder;
 import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.suggest.SuggestionSearchContext;
+import org.elasticsearch.search.vectors.FusedLinearWindows;
 import org.elasticsearch.tasks.CancellableTask;
 
 import java.io.IOException;
@@ -518,6 +519,14 @@ final class DefaultSearchContext extends SearchContext {
             parsedQuery(new ParsedQuery(new BoostQuery(query, queryBoost), parsedQuery()));
         }
         this.query = buildFilteredQuery(query);
+        FusedLinearWindows fusedLinearWindows = searchExecutionContext.fusedLinearWindows();
+        if (fusedLinearWindows != null) {
+            int windowSize = (int) resultWindow;
+            for (RescoreContext rescoreContext : rescore()) {
+                windowSize = Math.max(windowSize, rescoreContext.getWindowSize());
+            }
+            fusedLinearWindows.window(this.query, windowSize);
+        }
         if (lowLevelCancellation) {
             searcher().addQueryCancellation(() -> {
                 final CancellableTask task = getTask();
