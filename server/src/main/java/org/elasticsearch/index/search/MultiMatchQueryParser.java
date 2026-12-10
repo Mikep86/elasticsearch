@@ -59,8 +59,16 @@ public class MultiMatchQueryParser extends MatchQueryParser {
 
     private Float groupTieBreaker = null;
 
+    /** Paused while the [bayesian] and [linear] types build field queries they may drop; they count the kept ones afterwards. */
+    private final PausableQueryVisitor fieldQueryVisitor;
+
     public MultiMatchQueryParser(SearchExecutionContext context, QueryVisitor queryVisitor) {
+        this(context, new PausableQueryVisitor(queryVisitor));
+    }
+
+    private MultiMatchQueryParser(SearchExecutionContext context, PausableQueryVisitor queryVisitor) {
         super(context, queryVisitor);
+        this.fieldQueryVisitor = queryVisitor;
     }
 
     public void setTieBreaker(float tieBreaker) {
@@ -167,26 +175,34 @@ public class MultiMatchQueryParser extends MatchQueryParser {
         Map<Query, Float> additionalClauses
     ) throws IOException {
         final BayesianBM25ShardParameters shardParameters = context.getBayesianBM25Parameters();
+        final List<Query> textQueries = new ArrayList<>();
         final List<Query> clauses = new ArrayList<>();
         final List<Float> boosts = new ArrayList<>();
 
-        for (Map.Entry<String, Float> entry : fieldNames.entrySet()) {
-            String fieldName = entry.getKey();
-            if (context.getFieldType(fieldName) == null) {
-                // ignore unmapped fields
-                continue;
-            }
+        fieldQueryVisitor.pause();
+        try {
+            for (Map.Entry<String, Float> entry : fieldNames.entrySet()) {
+                String fieldName = entry.getKey();
+                if (context.getFieldType(fieldName) == null) {
+                    // ignore unmapped fields
+                    continue;
+                }
 
-            Query query = parse(MatchQueryParser.Type.BOOLEAN, fieldName, value);
-            query = Queries.maybeApplyMinimumShouldMatch(query, minimumShouldMatch);
-            if (query == null || query instanceof MatchNoDocsQuery) {
-                continue;
-            }
+                Query query = parse(MatchQueryParser.Type.BOOLEAN, fieldName, value);
+                query = Queries.maybeApplyMinimumShouldMatch(query, minimumShouldMatch);
+                if (query == null || query instanceof MatchNoDocsQuery) {
+                    continue;
+                }
 
-            BayesianScoreEstimator.Parameters parameters = textParameters(shardParameters, fieldName, "bayesian");
-            clauses.add(new BayesianScoreQuery(query, parameters.alpha(), parameters.beta(), parameters.baseRate()));
-            boosts.add(entry.getValue() == null ? AbstractQueryBuilder.DEFAULT_BOOST : entry.getValue());
+                BayesianScoreEstimator.Parameters parameters = textParameters(shardParameters, fieldName, "bayesian");
+                textQueries.add(query);
+                clauses.add(new BayesianScoreQuery(query, parameters.alpha(), parameters.beta(), parameters.baseRate()));
+                boosts.add(entry.getValue() == null ? AbstractQueryBuilder.DEFAULT_BOOST : entry.getValue());
+            }
+        } finally {
+            fieldQueryVisitor.resume();
         }
+        countClauses(textQueries);
 
         for (Map.Entry<Query, Float> entry : additionalClauses.entrySet()) {
             clauses.add(entry.getKey());
@@ -194,7 +210,7 @@ public class MultiMatchQueryParser extends MatchQueryParser {
         }
 
         if (clauses.isEmpty()) {
-            return zeroTermsQuery.asQuery();
+            return countedZeroTermsQuery();
         }
         if (clauses.size() == 1) {
             return clauses.get(0);
@@ -219,29 +235,35 @@ public class MultiMatchQueryParser extends MatchQueryParser {
         final List<Double> textWeights = new ArrayList<>();
         int textFields = 0;
 
-        for (Map.Entry<String, Float> entry : fieldNames.entrySet()) {
-            String fieldName = entry.getKey();
-            if (context.getFieldType(fieldName) == null) {
-                // ignore unmapped fields
-                continue;
-            }
+        fieldQueryVisitor.pause();
+        try {
+            for (Map.Entry<String, Float> entry : fieldNames.entrySet()) {
+                String fieldName = entry.getKey();
+                if (context.getFieldType(fieldName) == null) {
+                    // ignore unmapped fields
+                    continue;
+                }
 
-            Query query = parse(MatchQueryParser.Type.BOOLEAN, fieldName, value);
-            query = Queries.maybeApplyMinimumShouldMatch(query, minimumShouldMatch);
-            if (query == null || query instanceof MatchNoDocsQuery) {
-                continue;
-            }
+                Query query = parse(MatchQueryParser.Type.BOOLEAN, fieldName, value);
+                query = Queries.maybeApplyMinimumShouldMatch(query, minimumShouldMatch);
+                if (query == null || query instanceof MatchNoDocsQuery) {
+                    continue;
+                }
 
-            textFields++;
-            double mass = queryIdfMass(fieldName, query);
-            if (mass <= 0) {
-                // no query term occurs in the field on this shard, so the field matches nothing; it still takes its share
-                continue;
+                textFields++;
+                double mass = queryIdfMass(fieldName, query);
+                if (mass <= 0) {
+                    // no query term occurs in the field on this shard, so the field matches nothing; it still takes its share
+                    continue;
+                }
+                float boost = entry.getValue() == null ? AbstractQueryBuilder.DEFAULT_BOOST : entry.getValue();
+                textQueries.add(query);
+                textWeights.add(boost / mass);
             }
-            float boost = entry.getValue() == null ? AbstractQueryBuilder.DEFAULT_BOOST : entry.getValue();
-            textQueries.add(query);
-            textWeights.add(boost / mass);
+        } finally {
+            fieldQueryVisitor.resume();
         }
+        countClauses(textQueries);
 
         final int semanticFields = additionalClauses.size();
         final double textShare = textFields == 0 ? 0 : (semanticFields == 0 ? 1.0 : 0.5) / textFields;
@@ -256,7 +278,7 @@ public class MultiMatchQueryParser extends MatchQueryParser {
         }
 
         if (clauses.isEmpty()) {
-            return zeroTermsQuery.asQuery();
+            return countedZeroTermsQuery();
         }
         if (clauses.size() == 1) {
             return clauses.get(0);
@@ -266,6 +288,22 @@ public class MultiMatchQueryParser extends MatchQueryParser {
             builder.add(clause, BooleanClause.Occur.SHOULD);
         }
         return builder.build();
+    }
+
+    /** Counts the clauses of the field queries that a fused type kept, which it built while {@link #fieldQueryVisitor} was paused. */
+    private void countClauses(List<Query> keptFieldQueries) {
+        for (Query query : keptFieldQueries) {
+            query.visit(queryVisitor);
+        }
+    }
+
+    /** The zero-terms query that a fused type returns when it keeps no clause, counted like any returned query. */
+    private Query countedZeroTermsQuery() {
+        Query query = zeroTermsQuery.asQuery();
+        if (query != null) {
+            query.visit(queryVisitor);
+        }
+        return query;
     }
 
     /** The shard's estimated parameters of a text field, failing the query when there are none. */

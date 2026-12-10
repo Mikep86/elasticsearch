@@ -9,6 +9,12 @@
 
 package org.elasticsearch.index.query;
 
+import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.Field;
+import org.apache.lucene.document.StringField;
+import org.apache.lucene.document.TextField;
+import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
@@ -24,13 +30,18 @@ import org.apache.lucene.search.PointRangeQuery;
 import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.lucene.search.MultiPhrasePrefixQuery;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.unit.Fuzziness;
+import org.elasticsearch.core.CheckedConsumer;
+import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.index.query.MultiMatchQueryBuilder.Type;
+import org.elasticsearch.search.internal.MaxClauseCountQueryVisitor;
 import org.elasticsearch.test.AbstractQueryTestCase;
 import org.hamcrest.Matchers;
 
@@ -39,6 +50,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.index.query.QueryBuilders.multiMatchQuery;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertBooleanSubQuery;
@@ -506,5 +518,56 @@ public class MultiMatchQueryBuilderTests extends AbstractQueryTestCase<MultiMatc
         assertThat(e.getMessage(), containsString("failed to parse date field [xxx"));
         // Without the truncation the reason holds the value five times
         assertThat(new ShardSearchFailure(e).reason().length(), lessThan(value.length()));
+    }
+
+    /**
+     * A [linear] field whose terms don't occur on the shard is left out of the query. Its clauses must not be counted either, which
+     * the clause count assertion in {@link AbstractQueryBuilder#toQuery(SearchExecutionContext)} checks.
+     */
+    public void testLinearCountsOnlyKeptFieldClauses() throws IOException {
+        try (Directory directory = newDirectory()) {
+            try (RandomIndexWriter iw = new RandomIndexWriter(random(), directory, new StandardAnalyzer())) {
+                Document document = new Document();
+                document.add(new TextField(TEXT_FIELD_NAME, "cancer survival", Field.Store.NO));
+                document.add(new StringField(KEYWORD_FIELD_NAME, "statin", Field.Store.NO));
+                iw.addDocument(document);
+                try (IndexReader reader = iw.getReader()) {
+                    SearchExecutionContext context = createSearchExecutionContext(newSearcher(reader));
+                    CheckedFunction<String, Query, IOException> linear = value -> new MultiMatchQueryBuilder(
+                        value,
+                        TEXT_FIELD_NAME,
+                        KEYWORD_FIELD_NAME
+                    ).type(Type.LINEAR).toQuery(context);
+
+                    // the keyword field doesn't hold the term, so only the text field remains
+                    Query query = linear.apply("cancer");
+                    assertThat(query, instanceOf(BoostQuery.class));
+                    assertEquals(new TermQuery(new Term(TEXT_FIELD_NAME, "cancer")), ((BoostQuery) query).getQuery());
+
+                    // neither field holds the term
+                    assertThat(linear.apply("deafness"), instanceOf(MatchNoDocsQuery.class));
+                }
+            }
+        }
+    }
+
+    /**
+     * A text field that analyzes to no terms is left out of a fused [bayesian] or [linear] query; only the clauses of the returned
+     * query may be counted, on top of the additional clauses the caller counted.
+     */
+    public void testFusedTypesCountOnlyKeptFieldClauses() throws IOException {
+        SearchExecutionContext context = createSearchExecutionContext();
+        Query additionalClause = new TermQuery(new Term(KEYWORD_FIELD_NAME, "statin"));
+        CheckedConsumer<Type, IOException> assertCounts = type -> {
+            MaxClauseCountQueryVisitor visitor = new MaxClauseCountQueryVisitor(Integer.MAX_VALUE);
+            additionalClause.visit(visitor);
+            Query query = new MultiMatchQueryBuilder("!!!", TEXT_FIELD_NAME).type(type)
+                .toFusedQuery(context, visitor, Set.of(), Map.of(additionalClause, 1f));
+            MaxClauseCountQueryVisitor recount = new MaxClauseCountQueryVisitor(Integer.MAX_VALUE);
+            query.visit(recount);
+            assertEquals(type.toString(), recount.getNumClauses(), visitor.getNumClauses());
+        };
+        assertCounts.accept(Type.BAYESIAN);
+        assertCounts.accept(Type.LINEAR);
     }
 }
